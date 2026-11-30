@@ -24,7 +24,7 @@ This extension operates independently of the separate Lectio Sync macOS app. It 
 
 ## User flow
 
-1. Install the extension and select **Start setup**.
+1. Install the extension and select **Åbn Lectio**.
 2. Sign into the real Lectio site with MitID and open your own **Skema** (students and teachers).
 3. Return to the extension and connect the calendar.
 4. Run the first sync. Later checks are automatic while the browser is able to run the extension.
@@ -224,3 +224,14 @@ See [PRIVACY.md](PRIVACY.md) before publishing.
 - [Google Calendar API scopes](https://developers.google.com/workspace/calendar/api/auth)
 - [Apple Safari Web Extensions](https://developer.apple.com/documentation/safariservices/safari_web_extensions)
 - [Apple EventKit access](https://developer.apple.com/documentation/eventkit/accessing-the-event-store)
+
+### Popup appearance and setup
+
+The Danish popup keeps its 400 × 600 layout through setup, calendar connection,
+first synchronization, status, and login recovery. A connected calendar is shown
+as ready for its first synchronization until a check actually succeeds.
+
+Under **Indstillinger → Udseende**, choose **Lys**, **Mørk**, or **Følg systemet**.
+Appearance is saved locally and follows system changes when that option is selected.
+Connection details and the next scheduled check are under **Forbindelser og seneste tjek**;
+calendar colour and the other event-content options remain under **Flere indstillinger**.
