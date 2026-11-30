@@ -24,7 +24,7 @@ This extension operates independently of the separate Lectio Sync macOS app. It 
 
 ## User flow
 
-1. Install the extension and select **Start setup**.
+1. Install the extension and select **Åbn Lectio**.
 2. Sign into the real Lectio site with MitID and open your own **Skema** (students and teachers).
 3. Return to the extension, confirm the detected personal timetable, and connect the calendar.
 4. Run the first sync. Later checks are automatic while the browser is able to run the extension.
@@ -49,13 +49,13 @@ To see the Lectio calendar in Apple Calendar, add the same Google account to App
 
 ### Updating to 0.3.8 after incorrect modules appeared
 
-Existing connections require one explicit confirmation before any timetable writes. Reload Lectio, open your personal **Skema** through Lectio's navigation, then open Lectio Sync. Choose **Open Lectio and detect my timetable**, check the school and student/teacher ID, and choose **Use this timetable**. A viewed timetable URL alone is never accepted as personal identity. Visiting another timetable cannot silently switch a confirmed connection. Use **Settings → Verify or change timetable** to deliberately choose a different identity.
+Existing connections require one explicit confirmation before any timetable writes. Reload Lectio, open your personal **Skema** through Lectio's navigation, then open Lectio Sync. Choose **Open Lectio and detect my timetable**, check the school and student/teacher ID, and choose **Brug dette skema**. A viewed timetable URL alone is never accepted as personal identity. Visiting another timetable cannot silently switch a confirmed connection. Use **Indstillinger → Forbindelser og seneste tjek → Bekræft eller skift skema** to deliberately choose a different identity.
 
 Every fetched timetable must confirm both the personal navigation identity and the displayed owner's form action. Missing or conflicting evidence, multiple timetables, conflicting duplicate modules, inconsistent brick dates, or contents for another week stop the check before event writes. Unsupported Lectio layouts pause synchronization rather than guessing ownership. The visible hold, teacher and room take precedence over a conflicting tooltip; conflicting hidden notes/homework and activity enrichment are omitted.
 
 Calendar reconciliation reads actual titles, descriptions, locations, times, cancellation colours and availability. A matching old fingerprint alone cannot hide incorrect calendar contents. Google writes carry available ETag preconditions and are guarded against connection changes.
 
-To review old incorrect modules, choose **Settings → Check calendar for repairs**. This reads the previous 12 weeks and the complete configured upcoming horizon (up to 12 weeks), showing the exact date range and each proposed addition, correction and removal. Previewing performs no calendar writes. **Apply reviewed repairs** re-reads Lectio and the calendar, rejects changed or expired reviews, and applies only the reviewed changes. Review tokens last ten minutes and are not persisted across background restarts; check again if the review expires. Only events marked as created by Lectio Sync are included. Unmarked private appointments are excluded even if returned by a calendar query. Events outside the displayed range are not repaired.
+To review old incorrect modules, choose **Indstillinger → Forbindelser og seneste tjek → Gennemgå kalenderrettelser**. This reads the previous 12 weeks and the complete configured upcoming horizon (up to 12 weeks), showing the exact date range and each proposed addition, correction and removal. Previewing performs no calendar writes. **Anvend gennemgåede rettelser** re-reads Lectio and the calendar, rejects changed or expired reviews, and applies only the reviewed changes. Review tokens last ten minutes and are not persisted across background restarts; check again if the review expires. Only events marked as created by Lectio Sync are included. Unmarked private appointments are excluded even if returned by a calendar query. Events outside the displayed range are not repaired.
 
 Normal scheduled checks still require two valid missing observations before deleting a module. Explicitly reviewed repairs may remove confirmed obsolete managed modules immediately. An interrupted repair reports that some changes may have been applied; a fresh review reconciles the remainder without duplicate inserts. No calendar reset is needed.
 
@@ -230,3 +230,14 @@ See [PRIVACY.md](PRIVACY.md) before publishing.
 - [Google Calendar API scopes](https://developers.google.com/workspace/calendar/api/auth)
 - [Apple Safari Web Extensions](https://developer.apple.com/documentation/safariservices/safari_web_extensions)
 - [Apple EventKit access](https://developer.apple.com/documentation/eventkit/accessing-the-event-store)
+
+### Popup appearance and setup
+
+The Danish popup keeps its 400 × 600 layout through setup, calendar connection,
+first synchronization, status, and login recovery. A connected calendar is shown
+as ready for its first synchronization until a check actually succeeds.
+
+Under **Indstillinger → Udseende**, choose **Lys**, **Mørk**, or **Følg systemet**.
+Appearance is saved locally and follows system changes when that option is selected.
+Connection details and the next scheduled check are under **Forbindelser og seneste tjek**;
+calendar colour and the other event-content options remain under **Flere indstillinger**.
