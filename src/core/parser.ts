@@ -1,5 +1,6 @@
 import { parse, type DefaultTreeAdapterMap } from "parse5";
-import type { LectioEvent } from "./types";
+import type { LectioAccount, LectioEvent } from "./types";
+import { identityFromTimetableUrl, lectioIdentityKey, personalIdentityFromLinks, schoolIdFromUrl } from "./account";
 
 type Node = DefaultTreeAdapterMap["node"];
 type Element = DefaultTreeAdapterMap["element"];
@@ -19,6 +20,7 @@ export class LectioParserError extends Error {
 
 export interface ParsedSchedule {
   events: LectioEvent[];
+  dates: string[];
   structuralMarkers: number;
 }
 
@@ -360,6 +362,7 @@ function parseBrick(node: Element, ancestors: Element[]): LectioEvent | undefine
   const href = getAttr(node, "href");
   const sourceId = parseSourceId(href);
   if (!dateTime || !sourceId) return undefined;
+  if (dayCell && dateTime.start.slice(0, 10) !== getAttr(dayCell, "data-date")) return undefined;
 
   const rawStatus = `${lines[0] ?? ""} ${getAttr(node, "class") ?? ""}`;
   const status: LectioEvent["status"] = /aflyst|cancelled/i.test(rawStatus)
@@ -377,17 +380,20 @@ function parseBrick(node: Element, ancestors: Element[]): LectioEvent | undefine
     /^Øvrigt indhold\s*:/i
   ]);
   const visible = visibleBrickFields(node);
+  const tooltipHold = boundedText(valueAfterLabel(lines, /^Hold\s*:/i), 300);
+  const metadataConflict = Boolean(visible && tooltipHold && visible.className !== tooltipHold);
 
   return {
     sourceId,
     title: visible?.title ?? eventTitle(node, lines),
-    note,
+    note: metadataConflict ? undefined : note,
+    ...(metadataConflict ? { metadataConflict: true } : {}),
     start: dateTime.start,
     end: dateTime.end,
     className: visible?.className ?? boundedText(valueAfterLabel(lines, /^Hold\s*:/i), 300),
     location: visible?.location ?? boundedText(valueAfterLabel(lines, /^Lokale(?:r)?\s*:/i), 300),
     teacher: visible?.teacher ?? boundedText(valueAfterLabel(lines, /^Lærer(?:e)?\s*:/i), 300),
-    homework,
+    homework: metadataConflict ? undefined : homework,
     status,
     sourceUrl: href ? new URL(href, "https://www.lectio.dk").toString() : undefined
   };
@@ -445,7 +451,7 @@ export function parseLectioActivityDetails(
   };
 }
 
-export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio.dk/lectio/"): ParsedSchedule {
+export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio.dk/lectio/", expectedAccount?: LectioAccount): ParsedSchedule {
   if (/broker\.unilogin\.dk|nemlog-in\.mitid\.dk|login\.aspx/i.test(finalUrl)) {
     throw new LectioParserError("AUTH_REQUIRED", "Lectio authentication is required.");
   }
@@ -458,6 +464,7 @@ export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio
   let structuralMarkers = 0;
   let scheduleTables = 0;
   let datedCells = 0;
+  const dates = new Set<string>();
   let eventCandidates = 0;
   let malformedCandidates = 0;
 
@@ -469,10 +476,18 @@ export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio
     if (!isElement(node)) return;
     if (node.tagName === "table" && hasClass(node, "s2skema")) {
       scheduleTables += 1;
+      if (expectedAccount) {
+        const form = ancestors.findLast(ancestor => ancestor.tagName === "form");
+        const owner = form && identityFromTimetableUrl(getAttr(form, "action") ?? "", expectedAccount.schoolId, finalUrl);
+        if (!owner || lectioIdentityKey(owner) !== lectioIdentityKey(expectedAccount)) {
+          throw new LectioParserError("UNEXPECTED_PAGE", "A timetable appeared outside the verified personal timetable form.");
+        }
+      }
       structuralMarkers += 1;
     }
-    if (node.tagName === "td" && getAttr(node, "data-date")) {
+    if (node.tagName === "td" && getAttr(node, "data-date") && ancestors.some(ancestor => ancestor.tagName === "table" && hasClass(ancestor, "s2skema"))) {
       datedCells += 1;
+      dates.add(getAttr(node, "data-date")!);
       structuralMarkers += 1;
     }
     const isDatedScheduleBrick = node.tagName === "a"
@@ -499,6 +514,25 @@ export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio
     throw new LectioParserError("UNEXPECTED_PAGE", "Lectio returned malformed schedule events.");
   }
 
-  const deduplicated = new Map(events.map((event) => [event.sourceId, event]));
-  return { events: [...deduplicated.values()], structuralMarkers };
+  if (expectedAccount) {
+    if (scheduleTables !== 1) throw new LectioParserError("UNEXPECTED_PAGE", "Lectio returned more than one timetable; ownership was ambiguous.");
+    const personal = personalIdentityFromLinks(findAll(document, element => element.tagName === "a")
+      .map(element => ({ href: getAttr(element, "href") ?? "", text: cleanText(textContent(element)) })), finalUrl);
+    const owners = findAll(document, element => element.tagName === "form")
+      .map(element => identityFromTimetableUrl(getAttr(element, "action") ?? "", expectedAccount.schoolId, finalUrl))
+      .filter(Boolean);
+    const expectedKey = lectioIdentityKey(expectedAccount);
+    if (schoolIdFromUrl(finalUrl) !== expectedAccount.schoolId || !personal || lectioIdentityKey(personal) !== expectedKey || !owners.length
+      || owners.some(owner => lectioIdentityKey(owner!) !== expectedKey)) {
+      throw new LectioParserError("UNEXPECTED_PAGE", "The page did not confirm both your personal identity and the displayed timetable owner. Open your own Skema and reconnect Lectio.");
+    }
+  }
+
+  const deduplicated = new Map<string, LectioEvent>();
+  for (const event of events) {
+    const previous = deduplicated.get(event.sourceId);
+    if (previous && JSON.stringify(previous) !== JSON.stringify(event)) throw new LectioParserError("UNEXPECTED_PAGE", "Lectio returned conflicting information for the same module.");
+    deduplicated.set(event.sourceId, event);
+  }
+  return { events: [...deduplicated.values()], dates: [...dates], structuralMarkers };
 }

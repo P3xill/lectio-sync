@@ -94,3 +94,11 @@ export function formatDisplayDateTime(date: Date): string {
 }
 
 export { COPENHAGEN_TIME_ZONE };
+
+/** UTC instant for a Copenhagen calendar-day boundary (including DST). */
+export function copenhagenDayStart(date: Date): string {
+  const midnight = new Date(`${date.toISOString().slice(0, 10)}T00:00:00Z`);
+  const local = formatCopenhagenDateTime(midnight);
+  const offset = Date.parse(`${local}Z`) - midnight.getTime();
+  return new Date(midnight.getTime() - offset).toISOString();
+}

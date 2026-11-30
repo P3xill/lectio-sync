@@ -91,8 +91,8 @@ test('Safari rejects untrusted responses and skips native calls for unchanged ev
 test('Google projection retains pagination and concurrent reads share authentication', async () => {
   const h = fixture(chrome, { tokenLatency: 5, fetch: async url => {
     const query = new URL(url).searchParams;
-    assert.equal(query.get('fields'), 'nextPageToken,items(id,status,extendedProperties/private)');
-    return Response.json({ items: [{ id: query.get('pageToken') ?? 'first', status: 'confirmed', extendedProperties: { private: { sourceId: 'absid:123', fingerprint: 'abc', lectioStatus: 'changed' } } }], ...(query.has('pageToken') ? {} : { nextPageToken: 'second' }) });
+    assert.equal(query.get('fields'), 'nextPageToken,items(id,status,etag,summary,description,location,start,end,colorId,transparency,extendedProperties/private)');
+    return Response.json({ items: [{ id: query.get('pageToken') ?? 'first', status: 'confirmed', extendedProperties: { private: { lectioSync: 'true', sourceId: 'absid:123', fingerprint: 'abc', lectioStatus: 'changed' } } }], ...(query.has('pageToken') ? {} : { nextPageToken: 'second' }) });
   } });
   const adapter = new h.api.GoogleCalendarAdapter();
   const window = { timeMin: '2026-09-28T00:00:00Z', timeMax: '2026-10-05T00:00:00Z' };
@@ -190,7 +190,11 @@ test('Google writes retain pacing, partial responses, and duplicate-ID recovery'
   const starts = [];
   let conflict = true;
   const h = fixture(chrome, { fetch: async (url, init) => {
-    starts.push(Date.now());
+    starts.push({ time: Date.now(), url, method: init.method });
+    if (!init.method) {
+      assert.equal(new URL(url).searchParams.get('fields'), 'id,etag,status,extendedProperties/private');
+      return Response.json({ id: 'id', etag: '"existing"', extendedProperties: { private: { lectioSync: 'true', sourceId: 'absid:123' } } });
+    }
     assert.equal(new URL(url).searchParams.get('fields'), 'id');
     if (init.method === 'POST' && conflict) { conflict = false; return new Response('duplicate', { status: 409 }); }
     return Response.json({ id: 'id' });
@@ -199,10 +203,10 @@ test('Google writes retain pacing, partial responses, and duplicate-ID recovery'
   const adapter = new h.api.GoogleCalendarAdapter();
   const summary = await adapter.apply('calendar', [{ kind: 'insert', event }, { kind: 'update', eventId: 'other', event }, { kind: 'noop', eventId: 'noop', sourceId: event.sourceId }]);
   assert.equal(summary.updated, 2); assert.equal(summary.unchanged, 1);
-  assert.equal(h.requests.length, 3);
+  assert.equal(h.requests.length, 4);
   const writes = h.requests.filter(r => r.method === 'POST' || r.url.includes('/other?'));
   assert.equal(writes.length, 2);
-  assert.ok(starts[2] - starts[0] >= 150);
+  assert.ok(starts.find(item => item.url.includes('/other?')).time - starts.find(item => item.method === 'POST').time >= 150);
 });
 
 test('A missing Google calendar is recreated with projected creation response', async () => {

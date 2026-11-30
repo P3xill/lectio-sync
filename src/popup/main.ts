@@ -1,15 +1,17 @@
 import type browser from "webextension-polyfill";
 import { formatDisplayDateTime } from "../core/date";
 import { CALENDAR_COLOR_OPTIONS, MAX_CHECK_INTERVAL_MINUTES, MIN_CHECK_INTERVAL_MINUTES } from "../core/settings";
-import { DEFAULT_STATE, type ExtensionState, type RuntimeMessage, type RuntimeResponse, type SyncSettings } from "../core/types";
+import { DEFAULT_STATE, type ExtensionState, type RuntimeMessage, type RuntimeResponse, type SyncSettings, type LectioCandidate, type RepairPreview, type SyncSummary } from "../core/types";
 import "./styles.css";
 
-type View = "main" | "settings" | "details";
+type View = "main" | "settings" | "details" | "identity" | "repair";
+type PopupState = ExtensionState & { lectioCandidate?: LectioCandidate };
+let repairPreview: RepairPreview | undefined;
 type Theme = "system" | "light" | "dark";
 interface UiPreferences { theme: Theme; confirmedLectioAt?: string }
 const UI_KEY = "lectioSyncPopupPreferencesV1";
 const root = document.querySelector<HTMLDivElement>("#app")!;
-let state: ExtensionState = structuredClone(DEFAULT_STATE);
+let state: PopupState = structuredClone(DEFAULT_STATE);
 let view: View = "main";
 let preferences: UiPreferences = { theme: "system" };
 let browserApi: typeof browser | undefined;
@@ -43,12 +45,12 @@ async function savePreferences(): Promise<void> {
   }
 }
 
-function previewState(): ExtensionState {
+function previewState(): PopupState {
   const mode = new URLSearchParams(location.search).get("preview") ?? "setup";
   const now = new Date().toISOString();
-  const next = structuredClone(DEFAULT_STATE);
+  const next: PopupState = structuredClone(DEFAULT_STATE);
   if (mode === "setup") return next;
-  next.lectioAccount = { schoolId: "23", studentId: "42", schoolName: "Rysensteen Gymnasium", connectedAt: now };
+  next.lectioAccount = { schoolId: "23", studentId: "42", schoolName: "Rysensteen Gymnasium", bindingVersion: 1, connectedAt: now };
   if (mode === "connected" || mode === "calendar" || mode === "google-connecting") {
     if (mode === "calendar") preferences.confirmedLectioAt = now;
     calendarConnectionPending = mode === "google-connecting";
@@ -60,6 +62,13 @@ function previewState(): ExtensionState {
   if (mode !== "ready") next.lastSuccessAt = now;
   next.nextSyncAt = new Date(Date.now() + 8 * 60_000).toISOString();
   if (mode === "settings") view = "settings";
+  if (mode === "repair") {
+    view = "repair";
+    repairPreview = { token: "preview-repair", from: now, through: new Date(Date.now() + 604800000).toISOString(), accountLabel: "Rysensteen Gymnasium",
+      changes: [{ kind: "update", title: "Matematik", start: now, previousTitle: "Tidligere modul", previousStart: now }], unchanged: 24 };
+  }
+  if (mode === "identity") { next.lectioCandidate = { schoolId: "23", studentId: "42", schoolName: "Rysensteen Gymnasium", token: "preview-identity" }; next.lectioAccount = undefined; }
+  if (mode === "legacy") next.lectioAccount!.bindingVersion = undefined;
   if (mode === "syncing") next.status = "syncing";
   if (mode === "expired") next.status = "lectio_expired";
   if (mode === "error" || mode === "partial-error") {
@@ -78,11 +87,18 @@ async function send<T = unknown>(message: RuntimeMessage): Promise<T> {
   if (isPreview()) {
     await new Promise(resolve => setTimeout(resolve, 250));
     if (message.type === "START_LECTIO_SETUP") {
-      state.lectioAccount ??= { schoolId: "23", studentId: "42", schoolName: "Rysensteen Gymnasium", connectedAt: new Date().toISOString() };
+      state.lectioAccount ??= { schoolId: "23", studentId: "42", schoolName: "Rysensteen Gymnasium", bindingVersion: 1, connectedAt: new Date().toISOString() };
     }
     if (message.type === "CONNECT_GOOGLE") {
       state = { ...state, googleCalendarId: "preview-calendar", googleCalendarName: "Lectio", status: "ready", lastError: undefined };
     }
+    if (message.type === "CONFIRM_LECTIO_ACCOUNT" && state.lectioCandidate?.token === message.token) {
+      state.lectioAccount = { schoolId: state.lectioCandidate.schoolId, studentId: state.lectioCandidate.studentId ?? "42", schoolName: state.lectioCandidate.schoolName, bindingVersion: 1, connectedAt: new Date().toISOString() };
+      state.lectioCandidate = undefined;
+    }
+    if (message.type === "CANCEL_LECTIO_CONFIRMATION") state.lectioCandidate = undefined;
+    if (message.type === "PREVIEW_REPAIR") return { token: "preview-repair", from: new Date().toISOString(), through: new Date(Date.now() + 604800000).toISOString(), accountLabel: "Rysensteen Gymnasium", changes: [], unchanged: 24 } as T;
+    if (message.type === "APPLY_REPAIR") return { inserted: 0, updated: 1, deleted: 0, unchanged: 24, fetched: 25, completedAt: new Date().toISOString() } as T;
     if (message.type === "UPDATE_SETTINGS") state = { ...state, settings: { ...state.settings, ...message.settings } };
     if (message.type === "SYNC_NOW" || message.type === "CHECK_LECTIO") {
       state = { ...state, status: "healthy", lastSuccessAt: new Date().toISOString(), lastError: undefined };
@@ -128,6 +144,10 @@ function header(back = false): HTMLElement {
   const button = node("button", { className: "back-button", text: "← Tilbage", attrs: { type: "button" } });
   button.disabled = busy;
   button.addEventListener("click", () => {
+    if (view === "identity") {
+      void perform(async () => { state = await send<PopupState>({ type: "CANCEL_LECTIO_CONFIRMATION" }); setView("main"); });
+      return;
+    }
     if (view === "settings" && dirtySettings()) { showUnsavedPrompt = true; render(); root.querySelector<HTMLElement>('[role="alert"]')?.scrollIntoView({ block: "nearest" }); }
     else { setView("main", returnFocus); render(); }
   });
@@ -162,7 +182,7 @@ function appleNote(): HTMLElement {
 }
 async function sync(type: "SYNC_NOW" | "CHECK_LECTIO" = "SYNC_NOW"): Promise<void> {
   try { await send({ type }); }
-  finally { state = await send<ExtensionState>({ type: "GET_POPUP_STATE" }); }
+  finally { state = await send<PopupState>({ type: "GET_POPUP_STATE" }); }
 }
 function connections(): HTMLElement {
   const row = (label: string, connected: boolean, detail?: string) => node("tr", {},
@@ -176,7 +196,7 @@ function setupView(): HTMLElement {
   ["Log ind på Lectio", "Åbn dit eget Skema", "Forbind din kalender"].forEach((text, index) => steps.append(node("li", {}, node("span", { className: "step-number", text: String(index + 1), attrs: { "aria-hidden": "true" } }), node("span", { text }))));
   const heading = title("Dit skema."); heading.append(node("br"), document.createTextNode("I din kalender."));
   return shell("setup-content", heading, steps, node("div", { className: "bottom-action" }, button("Åbn Lectio →", "primary", async () => {
-    state = await send<ExtensionState>({ type: "START_LECTIO_SETUP" });
+    state = await send<PopupState>({ type: "START_LECTIO_SETUP" });
     if (!state.lectioAccount) transientMessage = "Log ind på Lectio, åbn dit eget Skema, og vend tilbage hertil.";
   })), appleNote());
 }
@@ -190,7 +210,7 @@ function calendarView(firstSync: boolean): HTMLElement {
   return shell(`connection-content${firstSync ? " ready-content" : ""}`, title(firstSync ? "Alt er forbundet." : "Forbind din kalender"), connections(),
     node("div", { className: "bottom-action" }, button(firstSync ? (busy ? "Synkroniserer…" : "Synkroniser mit skema →") : `${connectLabel} →`, "primary", async () => {
       if (firstSync) await sync();
-      else state = await send<ExtensionState>({ type: "CONNECT_GOOGLE" });
+      else state = await send<PopupState>({ type: "CONNECT_GOOGLE" });
       focusAfterRender = "h1";
     })), !firstSync ? appleNote() : undefined);
 }
@@ -210,7 +230,7 @@ function recoveryView(expired: boolean): HTMLElement {
       return el;
     };
     return shell("recovery-content", heading, node("div", { className: "recovery-actions" },
-      step("1", "Åbn Lectio", "primary", async () => { state = await send<ExtensionState>({ type: "START_LECTIO_SETUP" }); }),
+      step("1", "Åbn Lectio", "primary", async () => { state = await send<PopupState>({ type: "START_LECTIO_SETUP" }); }),
       step("2", "Tjek forbindelsen", "secondary", () => sync("CHECK_LECTIO"))));
   }
   const reconnect = state.status === "google_disconnected";
@@ -218,7 +238,7 @@ function recoveryView(expired: boolean): HTMLElement {
   return shell("error-content", title(reconnect ? "Forbind kalenderen igen" : "Synkronisering er sat på pause"),
     node("p", { className: "safety-note", text: state.lastError?.calendarMayHaveChanged ? "En opdatering blev afbrudt. Prøv igen for at færdiggøre ændringerne." : "Dine kalenderaftaler er bevaret." }),
     node("div", { className: "bottom-action" }, button(reconnect ? connectLabel : "Prøv igen", "primary", async () => {
-      if (reconnect) state = await send<ExtensionState>({ type: "CONNECT_GOOGLE" }); else await sync();
+      if (reconnect) state = await send<PopupState>({ type: "CONNECT_GOOGLE" }); else await sync();
     }), details), existingCalendarRecovery());
 }
 function selectField(label: string, id: string, options: Array<[string, string]>, value: string) {
@@ -240,9 +260,13 @@ function connectionDetails(): HTMLElement {
   add("Næste tjek", state.nextSyncAt ? formatDisplayDateTime(new Date(state.nextSyncAt)) : "Sat på pause");
   return node("details", { className: "settings-details" }, node("summary", { text: "Forbindelser og seneste tjek" }), list,
     node("p", { text: "Automatiske tjek kræver, at browseren kører." }),
-    button("Skift forbindelse →", "quiet", async () => {
-      if (!state.lectioAccount) state = await send<ExtensionState>({ type: "START_LECTIO_SETUP" });
-      else state = await send<ExtensionState>({ type: "CONNECT_GOOGLE" });
+    button("Bekræft eller skift skema →", "quiet", () => { setView("identity"); }),
+    button("Gennemgå kalenderrettelser", "quiet", async () => {
+      repairPreview = await send<RepairPreview>({ type: "PREVIEW_REPAIR" }); setView("repair");
+    }),
+    button("Skift kalender →", "quiet", async () => {
+      if (!state.lectioAccount) state = await send<PopupState>({ type: "START_LECTIO_SETUP" });
+      else state = await send<PopupState>({ type: "CONNECT_GOOGLE" });
       setView("main");
     }), existingCalendarRecovery(), appleNote());
 }
@@ -279,7 +303,7 @@ function settingsView(): HTMLElement {
     if (!form.reportValidity()) return;
     updateDraft();
     const settings = { ...draft };
-    void perform(async () => { state = await send<ExtensionState>({ type: "UPDATE_SETTINGS", settings }); setView("main", returnFocus); });
+    void perform(async () => { state = await send<PopupState>({ type: "UPDATE_SETTINGS", settings }); setView("main", returnFocus); });
   };
   const saveButton = node("button", { className: "primary", text: "Gem indstillinger", attrs: { type: "submit" } }); saveButton.disabled = busy;
   form.addEventListener("submit", event => { event.preventDefault(); save(); });
@@ -303,7 +327,7 @@ function existingCalendarRecovery(): HTMLElement | undefined {
   use.addEventListener("click", () => {
     input.value = input.value.trim(); if (!input.reportValidity()) return;
     const calendarId = input.value; existingCalendarIdDraft = calendarId;
-    void perform(async () => { state = await send<ExtensionState>({ type: "CONNECT_GOOGLE", calendarId }); existingCalendarIdDraft = ""; setView("main"); });
+    void perform(async () => { state = await send<PopupState>({ type: "CONNECT_GOOGLE", calendarId }); existingCalendarIdDraft = ""; setView("main"); });
   });
   // Recovery is associated with its own form, never the settings form.
   input.addEventListener("keydown", event => { if (event.key === "Enter") { event.preventDefault(); use.click(); } });
@@ -312,14 +336,56 @@ function existingCalendarRecovery(): HTMLElement | undefined {
     node("label", { className: "stacked-field", attrs: { for: "existing-calendar-id" } }, node("span", { text: "Kalender-id" }), input), use);
   return details;
 }
+function accountLabel(account?: { schoolId: string; studentId?: string; teacherId?: string; schoolName?: string }): string {
+  if (!account) return "Intet skema bekræftet";
+  return `${account.schoolName ?? `Skole ${account.schoolId}`} · ${account.teacherId ? "Lærer" : "Elev"} ${account.teacherId ?? account.studentId}`;
+}
+function identityView(): HTMLElement {
+  const candidate = state.lectioCandidate;
+  return shell("identity-content", title("Bekræft dit skema"),
+    node("p", { text: "Åbn dit eget Skema via Lectios menu, og kontrollér oplysningerne før du bekræfter." }),
+    state.lectioAccount ? node("p", { text: `Nuværende: ${accountLabel(state.lectioAccount)}` }) : undefined,
+    candidate ? node("p", { className: "identity-candidate", text: accountLabel(candidate), attrs: { role: "status" } }) : undefined,
+    node("div", { className: "bottom-action" },
+      candidate ? button("Brug dette skema", "primary", async () => {
+        state = await send<PopupState>({ type: "CONFIRM_LECTIO_ACCOUNT", token: candidate.token });
+        repairPreview = undefined; setView("main");
+      }) : undefined,
+      button(candidate ? "Tjek Lectio igen" : "Åbn Lectio og find mit skema", "secondary", async () => {
+        state = await send<PopupState>({ type: "START_LECTIO_SETUP" });
+        if (!state.lectioCandidate) transientMessage = "Åbn dit eget Skema, genindlæs siden, og åbn Lectio Sync igen.";
+      })));
+}
+function repairView(): HTMLElement {
+  const preview = repairPreview;
+  const changes = node("div", { className: "repair-changes", attrs: { "aria-label": "Foreslåede kalenderrettelser" } });
+  for (const change of preview?.changes ?? []) {
+    changes.append(node("article", { className: "repair-change" },
+      node("strong", { text: `${change.kind === "insert" ? "Tilføj" : change.kind === "update" ? "Ret" : "Fjern"}: ${change.title}` }),
+      node("p", { text: change.start.replace("T", " ") }),
+      change.kind === "update" ? node("p", { text: `Tidligere: ${change.previousTitle} · ${change.previousStart?.replace("T", " ")}` }) : undefined));
+  }
+  return shell("repair-content", title("Gennemgå rettelser"),
+    node("p", { text: "Kun kalenderaftaler oprettet af Lectio Sync indgår. Kalenderen ændres først, når du anvender rettelserne." }),
+    preview ? node("p", { text: `${preview.accountLabel} · ${formatDisplayDateTime(new Date(preview.from))} – ${formatDisplayDateTime(new Date(Date.parse(preview.through) - 1))}` }) : undefined,
+    node("p", { text: preview ? `${preview.changes.length} foreslåede rettelser · ${preview.unchanged} korrekte moduler` : "Gennemgangen er udløbet. Tjek igen." }), changes,
+    node("div", { className: "bottom-action" }, preview?.changes.length ? button("Anvend gennemgåede rettelser", "primary", async () => {
+      try {
+        const result = await send<SyncSummary>({ type: "APPLY_REPAIR", token: preview.token });
+        state = await send<PopupState>({ type: "GET_POPUP_STATE" }); repairPreview = undefined; setView("main");
+        transientMessage = `Rettelser gennemført: ${result.inserted} tilføjet, ${result.updated} rettet, ${result.deleted} fjernet.`;
+      } catch (error) { repairPreview = undefined; throw error; }
+    }) : undefined,
+    button("Tjek igen", "secondary", async () => { repairPreview = await send<RepairPreview>({ type: "PREVIEW_REPAIR" }); })));
+}
 function detailsView(): HTMLElement {
   const error = state.lastError;
   const list = node("dl", { className: "metadata error-metadata" });
   for (const [key, value] of [["Version", isPreview() ? "Forhåndsvisning" : browserApi?.runtime.getManifest().version ?? "Ukendt"], ["Fejl", error?.code ?? "UNKNOWN"], ["Tidspunkt", error ? formatDisplayDateTime(new Date(error.occurredAt)) : "Ukendt"], ["Tekniske detaljer", error?.technicalDetail ?? error?.message ?? "Ingen detaljer."]]) list.append(node("dt", { text: key }), node("dd", { text: value }));
   return shell("details-content", title(error?.calendarMayHaveChanged ? "Opdatering afbrudt" : "Synkronisering stoppet"), list,
     button(error?.code === "GOOGLE_AUTH_REQUIRED" ? connectLabel : "Prøv igen", "primary", async () => {
-      try { if (error?.code === "GOOGLE_AUTH_REQUIRED") state = await send<ExtensionState>({ type: "CONNECT_GOOGLE" }); else await sync(); }
-      finally { state = await send<ExtensionState>({ type: "GET_POPUP_STATE" }); setView("main"); }
+      try { if (error?.code === "GOOGLE_AUTH_REQUIRED") state = await send<PopupState>({ type: "CONNECT_GOOGLE" }); else await sync(); }
+      finally { state = await send<PopupState>({ type: "GET_POPUP_STATE" }); setView("main"); }
     }));
 }
 function pendingView(): HTMLElement {
@@ -330,6 +396,8 @@ function pendingView(): HTMLElement {
 function render(): void {
   let content: HTMLElement;
   if (calendarConnectionPending) content = pendingView();
+  else if (view === "identity" || state.lectioCandidate || state.lectioAccount && state.lectioAccount.bindingVersion !== 1) content = identityView();
+  else if (view === "repair") content = repairView();
   else if (view === "settings") content = settingsView();
   else if (view === "details") content = detailsView();
   else if (state.status === "lectio_expired") content = recoveryView(true);
@@ -350,7 +418,7 @@ function schedulePoll(): void {
   if (isPreview() || (!calendarConnectionPending && state.status !== "syncing")) return;
   progressTimer = setTimeout(() => {
     const wasConnecting = calendarConnectionPending;
-    void send<ExtensionState>({ type: "GET_POPUP_STATE" }).then(next => {
+    void send<PopupState>({ type: "GET_POPUP_STATE" }).then(next => {
       state = next; if (wasConnecting && !calendarConnectionPending) view = "main"; render();
     }).catch(() => { transientMessage = "Kunne ikke tjekke status. Luk og åbn Lectio Sync igen."; transientIsError = true; render(); });
   }, 1_000);
@@ -367,7 +435,7 @@ async function initialize(): Promise<void> {
     }
   } catch { /* An unreadable UI preference must never prevent loading the popup. */ }
   applyTheme();
-  state = isPreview() ? previewState() : await send<ExtensionState>({ type: "GET_POPUP_STATE" });
+  state = isPreview() ? previewState() : await send<PopupState>({ type: "GET_POPUP_STATE" });
   render();
 }
 void initialize().catch(error => { transientMessage = error instanceof Error ? error.message : "Lectio Sync kunne ikke indlæses. Prøv igen."; transientIsError = true; render(); });

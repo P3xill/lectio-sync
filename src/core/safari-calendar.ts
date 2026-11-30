@@ -58,13 +58,14 @@ export class SafariCalendarAdapter implements CalendarAdapter {
     return this.send("LIST_EVENTS", { calendarId, window });
   }
 
-  apply(calendarId: string, operations: ReconciliationOperation[]): Promise<SyncSummary> {
+  async apply(calendarId: string, operations: ReconciliationOperation[], beforeWrite?: () => Promise<void>): Promise<SyncSummary> {
     if (operations.every((operation) => operation.kind === "noop")) {
       return Promise.resolve({
         inserted: 0, updated: 0, deleted: 0, unchanged: operations.length,
         fetched: operations.length, completedAt: new Date().toISOString()
       });
     }
+    await beforeWrite?.();
     return this.send("APPLY_OPERATIONS", { calendarId, operations });
   }
 

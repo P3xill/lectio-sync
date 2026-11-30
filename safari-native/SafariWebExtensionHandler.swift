@@ -76,7 +76,16 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                           let marker = self.readMarker(from: event.url) else { return nil }
                     var result: [String: Any] = [
                         "id": id,
-                        "sourceId": marker.sourceId
+                        "sourceId": marker.sourceId,
+                        "content": [
+                            "summary": event.title ?? "",
+                            "description": event.notes ?? "",
+                            "location": event.location ?? "",
+                            "start": ["dateTime": self.instantFormatter.string(from: event.startDate)],
+                            "end": ["dateTime": self.instantFormatter.string(from: event.endDate)],
+                            "transparency": event.availability == .free ? "transparent" : "opaque",
+                            "colorSupported": false
+                        ]
                     ]
                     if let fingerprint = marker.fingerprint { result["fingerprint"] = fingerprint }
                     if event.status == .canceled { result["status"] = "cancelled" }

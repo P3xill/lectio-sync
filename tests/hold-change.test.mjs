@@ -80,7 +80,7 @@ for (const mismatch of ['elevid=99', 'week=012027', 'type=klasse', 'school', 'ac
       else if (mismatch !== 'activity') {
         const [key, value] = mismatch.split('='); returned.searchParams.set(key, value);
       }
-      const response = new Response(isActivity ? activity : brick());
+      const response = new Response(isActivity ? activity : mismatch === 'activity' ? brick('3 FY-v • CH • 35') : brick());
       Object.defineProperty(response, 'url', { value: returned.href });
       return response;
     } });

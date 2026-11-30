@@ -13,6 +13,16 @@ import {
   type SyncStatus
 } from "./types";
 
+// All state reads/updates share one queue in the background context. This
+// prevents installation, identity confirmation and sync bookkeeping from
+// overwriting one another with snapshots read before a concurrent change.
+let stateQueue: Promise<unknown> = Promise.resolve();
+function withStateQueue<T>(work: () => Promise<T>): Promise<T> {
+  const result = stateQueue.then(work);
+  stateQueue = result.then(() => undefined, () => undefined);
+  return result;
+}
+
 const STATE_KEY = "lectioSyncStateV1";
 const MAX_STORED_SNAPSHOTS = 2_000;
 const MAX_IDENTIFIER_LENGTH = 512;
@@ -33,6 +43,7 @@ const SYNC_STATUSES = new Set<SyncStatus>([
 ]);
 
 const SAFE_ERROR_CODES = new Set<SafeError["code"]>([
+  "LECTIO_IDENTITY_REQUIRED",
   "LECTIO_AUTH_REQUIRED",
   "LECTIO_UNEXPECTED_PAGE",
   "LECTIO_NETWORK",
@@ -114,6 +125,7 @@ function sanitizeLectioAccount(value: unknown, fallbackConnectedAt?: string): Le
   return {
     schoolId,
     ...identity,
+    ...(value.bindingVersion === 1 ? { bindingVersion: 1 as const } : {}),
     ...(schoolName ? { schoolName } : {}),
     connectedAt: validTimestamp(value.connectedAt)
       ?? fallbackConnectedAt
@@ -239,34 +251,36 @@ async function readState(includeSnapshots: boolean): Promise<ExtensionState> {
 }
 
 export function getState(): Promise<ExtensionState> {
-  return readState(true);
+  return withStateQueue(() => readState(true));
 }
 
 /** Popup/identity checks never use reconciliation snapshots. */
 export function getStateSummary(): Promise<ExtensionState> {
-  return readState(false);
+  return withStateQueue(() => readState(false));
 }
 
 export async function setState(state: ExtensionState): Promise<void> {
-  await browser.storage.local.set({ [STATE_KEY]: sanitizeState(state) });
+  await withStateQueue(() => browser.storage.local.set({ [STATE_KEY]: sanitizeState(state) }));
 }
 
-export async function patchState(patch: Partial<ExtensionState>, beforeWrite?: () => void): Promise<ExtensionState> {
-  const current = await getState();
-  const next: ExtensionState = {
-    ...current,
-    ...patch,
-    settings: patch.settings ? { ...current.settings, ...patch.settings } : current.settings,
-    sourceSnapshots: patch.sourceSnapshots ?? current.sourceSnapshots
-  };
-  // getState already validated unchanged snapshots. Revalidate only a supplied
-  // replacement; avoid scanning thousands of entries for a status/settings patch.
-  const sanitized = sanitizeState(next, patch.sourceSnapshots === undefined ? current.sourceSnapshots : undefined);
-  beforeWrite?.();
-  await browser.storage.local.set({ [STATE_KEY]: sanitized });
-  return sanitized;
+export function patchState(patch: Partial<ExtensionState>, beforeWrite?: () => void): Promise<ExtensionState> {
+  return withStateQueue(async () => {
+    const current = await readState(true);
+    const next: ExtensionState = {
+      ...current,
+      ...patch,
+      settings: patch.settings ? { ...current.settings, ...patch.settings } : current.settings,
+      sourceSnapshots: patch.sourceSnapshots ?? current.sourceSnapshots
+    };
+    // getState already validated unchanged snapshots. Revalidate only a supplied
+    // replacement; avoid scanning thousands of entries for a status/settings patch.
+    const sanitized = sanitizeState(next, patch.sourceSnapshots === undefined ? current.sourceSnapshots : undefined);
+    beforeWrite?.();
+    await browser.storage.local.set({ [STATE_KEY]: sanitized });
+    return sanitized;
+  });
 }
 
 export async function clearState(): Promise<void> {
-  await browser.storage.local.remove(STATE_KEY);
+  await withStateQueue(() => browser.storage.local.remove(STATE_KEY));
 }

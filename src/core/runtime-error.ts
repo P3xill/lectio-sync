@@ -1,6 +1,7 @@
 import type { SafeError } from "./types";
 
 const SAFE_ERROR_CODES = new Set<SafeError["code"]>([
+  "LECTIO_IDENTITY_REQUIRED",
   "LECTIO_AUTH_REQUIRED",
   "LECTIO_UNEXPECTED_PAGE",
   "LECTIO_NETWORK",

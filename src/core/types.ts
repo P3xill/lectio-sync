@@ -16,6 +16,7 @@ export type LectioIdentity =
 export type LectioAccount = LectioIdentity & {
   schoolId: string;
   schoolName?: string;
+  bindingVersion?: 1;
   connectedAt: string;
 };
 
@@ -48,6 +49,7 @@ export interface ExtensionState {
 
 export interface SafeError {
   code:
+    | "LECTIO_IDENTITY_REQUIRED"
     | "LECTIO_AUTH_REQUIRED"
     | "LECTIO_UNEXPECTED_PAGE"
     | "LECTIO_NETWORK"
@@ -73,6 +75,7 @@ export interface LectioEvent {
   homework?: string;
   status: "confirmed" | "changed" | "cancelled";
   sourceUrl?: string;
+  metadataConflict?: boolean;
 }
 
 export interface SourceSnapshotState {
@@ -102,12 +105,50 @@ export interface ManagedCalendarEvent {
   fingerprint?: string;
   status?: string;
   lectioStatus?: LectioEvent["status"];
+  etag?: string;
+  content?: CalendarContent;
+}
+
+export interface CalendarContent {
+  summary?: string;
+  description?: string;
+  location?: string;
+  start?: { dateTime?: string; date?: string; timeZone?: string };
+  end?: { dateTime?: string; date?: string; timeZone?: string };
+  colorId?: string;
+  transparency?: string;
+  colorSupported?: boolean;
+}
+
+export interface LectioCandidate {
+  token: string;
+  schoolId: string;
+  studentId?: string;
+  teacherId?: string;
+  schoolName?: string;
+}
+
+export interface RepairChange {
+  kind: "insert" | "update" | "delete";
+  title: string;
+  start: string;
+  previousTitle?: string;
+  previousStart?: string;
+}
+
+export interface RepairPreview {
+  token: string;
+  from: string;
+  through: string;
+  accountLabel: string;
+  changes: RepairChange[];
+  unchanged: number;
 }
 
 export type ReconciliationOperation =
   | { kind: "insert"; event: CalendarEventInput }
-  | { kind: "update"; event: CalendarEventInput; eventId: string }
-  | { kind: "delete"; eventId: string; sourceId: string }
+  | { kind: "update"; event: CalendarEventInput; eventId: string; expectedEtag?: string }
+  | { kind: "delete"; eventId: string; sourceId: string; expectedEtag?: string }
   | { kind: "noop"; eventId: string; sourceId: string };
 
 export interface ReconciliationResult {
@@ -131,7 +172,11 @@ export type RuntimeMessage =
   | { type: "GET_STATE" }
   | { type: "GET_POPUP_STATE" }
   | { type: "START_LECTIO_SETUP" }
-  | { type: "LECTIO_PAGE_SEEN"; url: string; studentId?: string; teacherId?: string; schoolName?: string }
+  | { type: "CANCEL_LECTIO_CONFIRMATION" }
+  | { type: "CONFIRM_LECTIO_ACCOUNT"; token: string }
+  | { type: "PREVIEW_REPAIR" }
+  | { type: "APPLY_REPAIR"; token: string }
+  | { type: "LECTIO_PAGE_SEEN"; url: string; studentId?: string; teacherId?: string; schoolName?: string; identityEvidence?: string }
   | { type: "CONNECT_GOOGLE"; calendarId?: string }
   | { type: "SYNC_NOW" }
   | { type: "CHECK_LECTIO" }

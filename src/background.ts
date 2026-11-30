@@ -1,3 +1,4 @@
+import { applyCalendarRepair, previewCalendarRepair } from "./core/repair";
 import { lectioIdentity, lectioIdentityKey } from "./core/account";
 import type { LectioIdentity } from "./core/types";
 import browser from "webextension-polyfill";
@@ -15,6 +16,7 @@ import {
   type ExtensionState,
   type RuntimeMessage,
   type RuntimeResponse,
+  type LectioCandidate,
   type SyncSettings
 } from "./core/types";
 
@@ -27,6 +29,22 @@ interface LectioTab {
   id?: number;
   url?: string;
   windowId?: number;
+}
+
+let lectioCandidate: (LectioCandidate & { expiresAt: number }) | undefined;
+let setupRequested = false;
+function currentCandidate(): LectioCandidate | undefined {
+  if (!lectioCandidate || lectioCandidate.expiresAt < Date.now()) return undefined;
+  const { expiresAt: _, ...candidate } = lectioCandidate;
+  return candidate;
+}
+async function offerLectioAccount(schoolId: string, identity: LectioIdentity, schoolName?: string): Promise<void> {
+  const state = await getState();
+  if (state.lectioAccount?.bindingVersion === 1 && !setupRequested) return;
+  const key = `${schoolId}:${lectioIdentityKey(identity)}`;
+  const current = currentCandidate();
+  if (current && `${current.schoolId}:${lectioIdentityKey(current as LectioIdentity)}` === key) return;
+  lectioCandidate = { schoolId, ...identity, schoolName, token: crypto.randomUUID(), expiresAt: Date.now() + 5 * 60_000 };
 }
 
 let calendarConnectionRequest: { calendarId?: string; request: Promise<RuntimeResponse> } | undefined;
@@ -63,11 +81,18 @@ function parseRuntimeMessage(value: unknown): RuntimeMessage | undefined {
   switch (message.type) {
     case "GET_STATE":
     case "GET_POPUP_STATE":
+    case "CANCEL_LECTIO_CONFIRMATION":
     case "START_LECTIO_SETUP":
     case "SYNC_NOW":
     case "CHECK_LECTIO":
     case "OPEN_SETTINGS":
       return { type: message.type };
+    case "PREVIEW_REPAIR":
+      return { type: message.type };
+    case "CONFIRM_LECTIO_ACCOUNT":
+    case "APPLY_REPAIR":
+      if (typeof message.token !== "string" || !/^[0-9a-f-]{36}$/i.test(message.token)) return undefined;
+      return { type: message.type, token: message.token };
     case "CONNECT_GOOGLE":
       if (message.calendarId === undefined) return { type: message.type };
       if (
@@ -91,6 +116,7 @@ function parseRuntimeMessage(value: unknown): RuntimeMessage | undefined {
         url: message.url,
         studentId: message.studentId as string | undefined,
         teacherId: message.teacherId as string | undefined,
+        identityEvidence: message.identityEvidence === "personal-navigation-v1" ? message.identityEvidence : undefined,
         schoolName: message.schoolName as string | undefined
       };
     case "UPDATE_SETTINGS":
@@ -116,10 +142,24 @@ async function handleMessage(message: RuntimeMessage, sender: RuntimeSender = {}
       case "GET_STATE":
         return { ok: true, data: await refreshLectioConnection() };
       case "GET_POPUP_STATE":
-        return { ok: true, data: { ...await refreshLectioConnection(false), sourceSnapshots: {}, calendarConnectionPending: Boolean(calendarConnectionRequest) } };
-      case "START_LECTIO_SETUP":
-        await discoverLectioAccount(await openLectioTab());
+        return { ok: true, data: { ...await refreshLectioConnection(false), sourceSnapshots: {}, calendarConnectionPending: Boolean(calendarConnectionRequest), lectioCandidate: currentCandidate() } };
+      case "CANCEL_LECTIO_CONFIRMATION":
+        lectioCandidate = undefined;
+        setupRequested = false;
         return { ok: true, data: await getState() };
+      case "START_LECTIO_SETUP":
+        setupRequested = true;
+        lectioCandidate = undefined;
+        await discoverLectioAccount(await openLectioTab());
+        return { ok: true, data: { ...await getState(), lectioCandidate: currentCandidate() } };
+      case "CONFIRM_LECTIO_ACCOUNT": {
+        if (lectioSenderUrl(sender)) throw new Error("Confirm your timetable in the extension popup.");
+        const candidate = currentCandidate();
+        if (!candidate || message.token !== candidate.token) throw new Error("Timetable confirmation expired. Open your own Skema and try again.");
+        lectioCandidate = undefined;
+        setupRequested = false;
+        return { ok: true, data: await connectLectioAccount(candidate.schoolId, lectioIdentity(candidate)!, candidate.schoolName) };
+      }
       case "LECTIO_PAGE_SEEN": {
         const senderUrl = lectioSenderUrl(sender);
         const schoolId = senderUrl ? schoolIdFromUrl(senderUrl) : undefined;
@@ -127,10 +167,16 @@ async function handleMessage(message: RuntimeMessage, sender: RuntimeSender = {}
           throw new Error("Lectio account discovery came from an untrusted page.");
         }
         const identity = lectioIdentity(message);
-        if (!schoolId || !identity) return { ok: true };
-        const next = await connectLectioAccount(schoolId, identity, message.schoolName);
-        return { ok: true, data: next };
+        if (!schoolId || !identity || message.identityEvidence !== "personal-navigation-v1") return { ok: true };
+        await offerLectioAccount(schoolId, identity, message.schoolName);
+        return { ok: true, data: await getState() };
       }
+      case "PREVIEW_REPAIR":
+        if (lectioSenderUrl(sender)) throw new Error("Review repairs in the extension popup.");
+        return { ok: true, data: await previewCalendarRepair() };
+      case "APPLY_REPAIR":
+        if (lectioSenderUrl(sender)) throw new Error("Apply repairs in the extension popup.");
+        return { ok: true, data: await applyCalendarRepair(message.token) };
       case "CONNECT_GOOGLE": {
         return await connectGoogle(message.calendarId);
       }
@@ -161,6 +207,8 @@ async function handleMessage(message: RuntimeMessage, sender: RuntimeSender = {}
           await connectCalendarAdapterDisconnect();
         }
         if (message.target === "all") {
+          lectioCandidate = undefined;
+          setupRequested = false;
           await browser.alarms.clear(ALARM_NAME);
           await clearState();
           return { ok: true, data: await getState() };
@@ -192,18 +240,20 @@ async function connectLectioAccount(
   const currentAccount = state.lectioAccount;
   const accountChanged = currentAccount?.schoolId !== schoolId
     || !currentAccount || lectioIdentityKey(currentAccount) !== lectioIdentityKey(identity);
-  if (!accountChanged && state.status !== "lectio_expired" && currentAccount?.schoolName === schoolName) {
+  const bindingChanged = accountChanged || currentAccount?.bindingVersion !== 1;
+  if (!accountChanged && currentAccount?.bindingVersion === 1 && state.status !== "lectio_expired" && currentAccount?.schoolName === schoolName) {
     return state;
   }
   const account = {
     schoolId,
     ...identity,
+    bindingVersion: 1 as const,
     schoolName,
-    connectedAt: accountChanged
+    connectedAt: bindingChanged
       ? new Date().toISOString()
       : (currentAccount?.connectedAt ?? new Date().toISOString())
   };
-  const next = await patchState(accountChanged ? {
+  const next = await patchState(bindingChanged ? {
     ...lectioAccountHistoryReset(),
     lectioAccount: account,
     status: state.googleCalendarId ? "ready" : "not_configured"
@@ -217,7 +267,7 @@ async function connectLectioAccount(
       lastError: undefined
     } : {})
   });
-  if (accountChanged) await scheduleNextSync(next);
+  if (bindingChanged) await scheduleNextSync(next);
   return next;
 }
 
@@ -237,6 +287,8 @@ function lectioAccountHistoryReset(): Pick<
 }
 
 async function disconnectLectioAccount() {
+  lectioCandidate = undefined;
+  setupRequested = false;
   await browser.alarms.clear(ALARM_NAME);
   return patchState({
     ...lectioAccountHistoryReset(),
@@ -257,9 +309,10 @@ async function discoverLectioAccount(tab: LectioTab | undefined): Promise<boolea
       !response
       || schoolIdFromUrl(response.url) !== schoolId
       || !lectioIdentity(response)
+      || response.identityEvidence !== "personal-navigation-v1"
       || (response.schoolName !== undefined && (typeof response.schoolName !== "string" || response.schoolName.length > 120))
     ) return false;
-    await connectLectioAccount(schoolId, lectioIdentity(response)!, response.schoolName);
+    await offerLectioAccount(schoolId, lectioIdentity(response)!, response.schoolName);
     return true;
   } catch {
     // The tab may predate this extension build. Reloading it injects the current content script.
@@ -284,8 +337,8 @@ async function refreshLectioConnection(includeSnapshots = true) {
     }
   }
 
-  if (!state.lectioAccount) return state;
-  return disconnectLectioAccount();
+  // Closed or different tabs must never disconnect or silently replace a binding.
+  return state;
 }
 
 async function restoreSafariCalendarConnection(state: Awaited<ReturnType<typeof getState>>) {

@@ -15,6 +15,7 @@ if (schoolId && account) {
     type: "LECTIO_PAGE_SEEN",
     url: location.href,
     ...account,
+    identityEvidence: "personal-navigation-v1",
     schoolName: schoolNameFromDocument(document)
   };
   void browser.runtime.sendMessage(message).catch(() => undefined);
@@ -25,6 +26,7 @@ browser.runtime.onMessage.addListener((value: unknown) => {
     return Promise.resolve({
       url: location.href,
       ...accountFromDocument(document),
+      identityEvidence: "personal-navigation-v1",
       schoolName: schoolNameFromDocument(document)
     } satisfies LectioDiscoveryResponse);
   }
