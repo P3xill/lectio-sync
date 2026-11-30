@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { build } from 'esbuild';
 import { compileFixture, fixture, STATE_KEY, schedule, activity, account } from './helpers/performance-fixture.mjs';
 
-const teacher = { schoolId: '148', teacherId: '42', connectedAt: account.connectedAt };
+const teacher = { schoolId: '148', teacherId: '42', bindingVersion: 1, connectedAt: account.connectedAt };
 const accountBundle = await build({ entryPoints: ['src/core/account.ts'], bundle: true, write: false, format: 'iife', globalName: 'accountApi' });
 const context = vm.createContext({ URL });
 vm.runInContext(accountBundle.outputFiles[0].text, context);
@@ -13,9 +13,9 @@ const url = query => `https://www.lectio.dk/lectio/148/SkemaNy.aspx?${query}`;
 const doc = (baseURI, links = []) => ({ baseURI, querySelectorAll: () => links.map(([href, textContent]) => ({ href, textContent })) });
 
 test('Detect teacher and student schedules, prefer personal navigation, ignore unrelated IDs', () => {
-  assert.equal(api.accountFromDocument(doc(url('type=laerer&laererid=42'))).teacherId, '42');
-  assert.equal(api.accountFromDocument(doc(url('TYPE=LAERER&LAERERID=42'))).teacherId, '42');
-  assert.equal(api.accountFromDocument(doc(url('type=elev&elevid=42'))).studentId, '42');
+  assert.equal(api.accountFromDocument(doc(url('type=laerer&laererid=42'))), undefined);
+  assert.equal(api.accountFromDocument(doc(url(''), [[url('TYPE=LAERER&LAERERID=42'), 'Mit skema']])).teacherId, '42');
+  assert.equal(api.accountFromDocument(doc(url(''), [[url('type=elev&elevid=42'), 'Skema']])).studentId, '42');
   assert.equal(api.accountFromDocument(doc(url('type=elev&elevid=99'), [[url('type=laerer&laererid=42'), 'Skema']])).teacherId, '42');
   assert.equal(api.accountFromDocument(doc('https://www.lectio.dk/lectio/148/default.aspx', [[url('laererid=99'), 'Another teacher']])), undefined);
   for (const query of ['laererid=abc', 'elevid=42&laererid=42', 'type=elev&laererid=42']) {

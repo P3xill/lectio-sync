@@ -1,16 +1,18 @@
 import type browser from "webextension-polyfill";
 import { formatDisplayDateTime, formatDisplayTime } from "../core/date";
 import { CALENDAR_COLOR_OPTIONS, MAX_CHECK_INTERVAL_MINUTES, MIN_CHECK_INTERVAL_MINUTES } from "../core/settings";
-import { DEFAULT_STATE, type ExtensionState, type RuntimeMessage, type RuntimeResponse } from "../core/types";
+import { DEFAULT_STATE, type ExtensionState, type RuntimeMessage, type RuntimeResponse, type LectioCandidate, type RepairPreview, type SyncSummary } from "../core/types";
 import "./styles.css";
 
-type View = "main" | "settings" | "details";
+type View = "main" | "settings" | "details" | "identity" | "repair";
+type PopupState = ExtensionState & { lectioCandidate?: LectioCandidate };
+let repairPreview: RepairPreview | undefined;
 
 const appRoot = document.querySelector<HTMLDivElement>("#app");
 if (!appRoot) throw new Error("Popup root is missing.");
 const root: HTMLDivElement = appRoot;
 
-let state: ExtensionState = DEFAULT_STATE;
+let state: PopupState = DEFAULT_STATE;
 let view: View = "main";
 let busy = false;
 let transientMessage = "";
@@ -38,7 +40,7 @@ function previewState(): ExtensionState {
   const preview = new URLSearchParams(location.search).get("preview") ?? "setup";
   const now = new Date();
   const connected = {
-    lectioAccount: { schoolId: "23", studentId: "42", schoolName: "Rysensteen Gymnasium", connectedAt: now.toISOString() },
+    lectioAccount: { schoolId: "23", studentId: "42", schoolName: "Rysensteen Gymnasium", connectedAt: now.toISOString(), bindingVersion: 1 as const },
     googleCalendarId: "preview-calendar",
     googleCalendarName: "Lectio"
   };
@@ -168,7 +170,7 @@ function focusPendingTarget(): void {
   target.focus({ preventScroll: true });
 }
 
-function header(title = "Lectio Sync", back = false, showMenu = true): HTMLElement {
+function header(title = "Lectio Sync", back = false, showMenu = true, onBack?: () => Promise<void>): HTMLElement {
   const left = node("div", { className: "brand" }, icon("calendar"), node("span", { text: title }));
   if (!back && !showMenu) return node("header", { className: "app-header" }, left);
   const action = back
@@ -178,6 +180,7 @@ function header(title = "Lectio Sync", back = false, showMenu = true): HTMLEleme
     }, node("span", { text: "←", attrs: { "aria-hidden": "true" } }))
     : node("button", { className: "menu-button", attrs: { type: "button", "aria-label": "Open settings", "data-focus-key": "settings-menu" } }, icon("settings"));
   action.addEventListener("click", () => {
+    if (back && onBack) { void perform(onBack); return; }
     if (back) setView("main", backFocusSelector);
     else openSubView("settings", settingsMenuFocusSelector);
     render();
@@ -362,10 +365,10 @@ function healthyView(): HTMLElement {
   );
   return node("div", { className: "popup-shell" }, header(), node("main", { className: "content status-content" },
     mark,
-    node("h1", { className: "success-title", text: syncing ? "Syncing safely" : "Up to date" }),
+    node("h1", { className: "success-title", text: syncing ? "Syncing safely" : state.status === "ready" || !state.lastSuccessAt ? "Ready to sync" : "Up to date" }),
     node("p", { className: "lead", text: `Last checked ${formatRelative(state.lastSuccessAt)}` }),
     node("div", { className: "status-list" },
-      statusRow("Lectio", Boolean(state.lectioAccount)),
+      statusRow("Lectio", Boolean(state.lectioAccount), accountLabel(state.lectioAccount)),
       statusRow(calendarStatusLabel, Boolean(state.googleCalendarId))
     ),
     node("div", { className: "next-check" }, icon("clock"), node("span", { text: nextCheckLabel(state.nextSyncAt) })),
@@ -470,6 +473,16 @@ function settingsView(): HTMLElement {
     node("h1", { text: "Settings" }),
     node("p", { className: "lead", text: "Keep the extension quiet, private, and predictable." }),
     appleCalendarNote(),
+    node("section", { className: "settings-form", attrs: { "aria-label": "Timetable and calendar repair" } },
+      node("h2", { text: "Your timetable" }),
+      node("p", { text: accountLabel(state.lectioAccount) }),
+      actionButton("Verify or change timetable", "secondary full", async () => { setView("identity"); }),
+      actionButton("Check calendar for repairs", "secondary full", async () => {
+        repairPreview = await send<RepairPreview>({ type: "PREVIEW_REPAIR" });
+        setView("repair");
+      }),
+      node("small", { text: "Checking repairs makes no calendar changes. You review the changes before applying them." })
+    ),
     form,
     node("p", { className: "settings-footnote", text: "Lectio credentials and page contents are never stored by the extension." }),
     transient()
@@ -540,6 +553,72 @@ function toggleField(label: string, detail: string, checked: boolean) {
   return { input, wrapper: node("label", { className: "toggle-field" }, copy, node("span", { className: "switch" }, input, node("span", { className: "switch-track" }))) };
 }
 
+function accountLabel(account?: { schoolId: string; studentId?: string; teacherId?: string; schoolName?: string }): string {
+  if (!account) return "No timetable confirmed";
+  return `${account.teacherId ? "Teacher" : "Student"} ${account.teacherId ?? account.studentId} · School ${account.schoolId}${account.schoolName ? ` · ${account.schoolName}` : ""}`;
+}
+
+function identityView(): HTMLElement {
+  const candidate = state.lectioCandidate;
+  return node("div", { className: "popup-shell" }, header("Confirm timetable", state.lectioAccount?.bindingVersion === 1, false, async () => {
+      state = await send<PopupState>({ type: "CANCEL_LECTIO_CONFIRMATION" });
+      setView("main");
+    }),
+    node("main", { className: "content settings-content" },
+      node("h1", { text: "Verify your timetable" }),
+      node("p", { className: "lead", text: "Open your own Skema through Lectio’s navigation. Confirm the school and student or teacher ID below before syncing." }),
+      state.lectioAccount ? node("p", { text: `Current connection: ${accountLabel(state.lectioAccount)}` }) : undefined,
+      candidate ? node("div", { className: "calendar-note", attrs: { role: "status" } }, node("p", { text: `Detected personal timetable: ${accountLabel(candidate)}` })) : undefined,
+      candidate ? actionButton("Use this timetable", "primary full", async () => {
+        state = await send<PopupState>({ type: "CONFIRM_LECTIO_ACCOUNT", token: candidate.token });
+        repairPreview = undefined;
+        setView("main");
+        transientMessage = "Timetable confirmed. Use Check calendar for repairs to review old incorrect modules.";
+      }) : undefined,
+      actionButton(candidate ? "Check Lectio again" : "Open Lectio and detect my timetable", "secondary full", async () => {
+        state = await send<PopupState>({ type: "START_LECTIO_SETUP" });
+        if (!state.lectioCandidate) transientMessage = "Open your own Skema, reload the Lectio page, then reopen Lectio Sync.";
+      }),
+      node("p", { text: "Browsing another person’s timetable will never switch this connection. Older connections need confirmation once after updating." }),
+      transient()
+    ));
+}
+
+function repairView(): HTMLElement {
+  const preview = repairPreview;
+  const changes = node("div", { className: "repair-changes", attrs: { "aria-label": "Proposed calendar changes" } });
+  for (const change of preview?.changes ?? []) {
+    changes.append(node("article", { className: "repair-change" },
+      node("strong", { text: `${change.kind === "insert" ? "Add" : change.kind === "update" ? "Correct" : "Remove"}: ${change.title}` }),
+      node("p", { text: change.start.replace("T", " ") }),
+      change.kind === "update" ? node("small", { text: `Previously: ${change.previousTitle} · ${change.previousStart?.replace("T", " ")}` }) : undefined
+    ));
+  }
+  return node("div", { className: "popup-shell" }, header("Calendar repair", true), node("main", { className: "content settings-content" },
+    node("h1", { text: "Review calendar repairs" }),
+    node("p", { className: "lead", text: "Review the proposed changes before applying them. Only events marked as created by Lectio Sync are included." }),
+    preview ? node("p", { text: `${preview.accountLabel} · ${formatDisplayDateTime(new Date(preview.from)).slice(0,10)} to ${formatDisplayDateTime(new Date(Date.parse(preview.through) - 1)).slice(0,10)}` }) : undefined,
+    node("p", { text: preview ? `${preview.changes.length} proposed changes · ${preview.unchanged} correct modules` : "The previous review is no longer valid. Check again to see current changes." }),
+    changes,
+    preview?.changes.length ? actionButton("Apply reviewed repairs", "primary full", async () => {
+      try {
+        const result = await send<SyncSummary>({ type: "APPLY_REPAIR", token: preview.token });
+        state = await send<PopupState>({ type: "GET_POPUP_STATE" });
+        repairPreview = undefined;
+        setView("main");
+        transientMessage = `Repair complete: ${result.inserted} added, ${result.updated} corrected, ${result.deleted} removed.`;
+      } catch (error) {
+        repairPreview = undefined;
+        throw error;
+      }
+    }) : undefined,
+    actionButton("Check again", "secondary full", async () => {
+      repairPreview = await send<RepairPreview>({ type: "PREVIEW_REPAIR" });
+    }),
+    transient()
+  ));
+}
+
 function detailsView(): HTMLElement {
   const error = state.lastError;
   const mayHaveChanged = Boolean(error?.calendarMayHaveChanged);
@@ -580,6 +659,8 @@ function transient(): HTMLElement | undefined {
 function render(): void {
   root.replaceChildren();
   if (calendarConnectionPending) root.append(connectionPendingView());
+  else if (view === "identity" || state.lectioCandidate || state.lectioAccount && state.lectioAccount.bindingVersion !== 1) root.append(identityView());
+  else if (view === "repair") root.append(repairView());
   else if (view === "settings") root.append(settingsView());
   else if (view === "details") root.append(detailsView());
   else if (state.status === "lectio_expired") root.append(recoveryView(true));

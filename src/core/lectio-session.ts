@@ -16,6 +16,7 @@ export interface LectioDiscoveryRequest {
 }
 
 export interface LectioDiscoveryResponse {
+  identityEvidence?: string;
   url: string;
   studentId?: string;
   teacherId?: string;

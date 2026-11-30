@@ -16,10 +16,10 @@ test('Deleted records absent from Lectio are not deleted again or retained in sn
 
 test('A live event is preferred over a deleted duplicate with the deterministic ID', () => {
   const h = fixture(bundle);
-  const desired = { id: 'stable', sourceId: 'lesson', fingerprint: 'same' };
+  const desired = { id: 'stable', sourceId: 'lesson', fingerprint: 'same', summary: 'Biology', description: '', start: '2026-09-30T08:00:00', end: '2026-09-30T09:00:00', transparency: 'opaque' };
   const result = h.api.reconcileEvents([desired], [
     { ...desired, status: 'cancelled' },
-    { ...desired, id: 'live', status: 'confirmed' },
+    { ...desired, id: 'live', status: 'confirmed', content: { summary: desired.summary, description: '', start: { dateTime: desired.start, timeZone: 'Europe/Copenhagen' }, end: { dateTime: desired.end, timeZone: 'Europe/Copenhagen' } } },
     { ...desired, id: 'deleted-duplicate', status: 'cancelled' }
   ], {}, now);
   assert.equal(result.operations.length, 1);
@@ -29,7 +29,7 @@ test('A live event is preferred over a deleted duplicate with the deterministic 
 
 test('A deleted lesson still present in Lectio can be restored', () => {
   const h = fixture(bundle);
-  const desired = { id: 'stable', sourceId: 'lesson', fingerprint: 'same' };
+  const desired = { id: 'stable', sourceId: 'lesson', fingerprint: 'same', summary: 'Biology', description: '', start: '2026-09-30T08:00:00', end: '2026-09-30T09:00:00', transparency: 'opaque' };
   const result = h.api.reconcileEvents([desired], [{ ...desired, status: 'cancelled' }], {}, now);
   assert.equal(result.operations.length, 1);
   assert.equal(result.operations[0].kind, 'update');
