@@ -12,13 +12,13 @@ This extension operates independently of the separate Lectio Sync macOS app. It 
 
 ## What works
 
-- Detects the school and student or teacher ID from the personal timetable after a normal Lectio login.
+- Requires explicit confirmation of the school and student or teacher ID from personal timetable navigation after a normal Lectio login. Browsing other timetables never changes the connection.
 - Reads linked normal-lesson activity pages to include their activity title and note while excluding attached-document contents.
 - Checks current and upcoming timetable weeks at a user-selected interval from 5 minutes to 24 hours while the browser can run extension alarms.
 - Inserts, updates, cancels, and safely removes events in one dedicated calendar.
 - Marks cancelled modules `AFLYST · …`, makes them free, and colors them red in Google Calendar.
 - Shows a desktop notification as soon as an automatic check detects that a previously synced module was cancelled; clicking it opens Google Calendar.
-- Stops before all calendar writes if Lectio returns a login page, an unrecognized page, a redirect, or a network failure.
+- Stops before event writes if Lectio returns a login page, an unrecognized page, a redirect, or a network failure.
 - Uses two consecutive valid “missing” observations before deleting an event.
 - Keeps homework off by default and never stores Lectio HTML, browser cookies, Google passwords, or MitID details. Firefox stores a revocable Google refresh token locally so background synchronization can continue after a browser restart.
 
@@ -26,7 +26,7 @@ This extension operates independently of the separate Lectio Sync macOS app. It 
 
 1. Install the extension and select **Start setup**.
 2. Sign into the real Lectio site with MitID and open your own **Skema** (students and teachers).
-3. Return to the extension and connect the calendar.
+3. Return to the extension, confirm the detected personal timetable, and connect the calendar.
 4. Run the first sync. Later checks are automatic while the browser is able to run the extension.
 
 When the Lectio session expires, the extension pauses and asks the user to sign in again. Existing calendar events are left untouched.
@@ -47,13 +47,19 @@ To see the Lectio calendar in Apple Calendar, add the same Google account to App
 
 ## Development
 
-### Updating to 0.3.7 after incorrect subjects appeared
+### Updating to 0.3.8 after incorrect modules appeared
 
-After installing the update, reload Lectio and open your personal **Skema** using Lectio's navigation, then select **Sync now**. Account discovery prefers that personal timetable over other students' links. The visible hold, teacher and room take precedence over conflicting tooltip metadata, and responses for another timetable or activity are rejected before calendar writes.
+Existing connections require one explicit confirmation before any timetable writes. Reload Lectio, open your personal **Skema** through Lectio's navigation, then open Lectio Sync. Choose **Open Lectio and detect my timetable**, check the school and student/teacher ID, and choose **Use this timetable**. A viewed timetable URL alone is never accepted as personal identity. Visiting another timetable cannot silently switch a confirmed connection. Use **Settings → Verify or change timetable** to deliberately choose a different identity.
 
-Existing matching events are updated. Obsolete managed lessons are removed after two successful observations that they are missing; allow the next scheduled check or run **Sync now** again. Updating invalidates future-week coverage so the next check reads the full configured horizon. No calendar reset is required.
+Every fetched timetable must confirm both the personal navigation identity and the displayed owner's form action. Missing or conflicting evidence, multiple timetables, conflicting duplicate modules, inconsistent brick dates, or contents for another week stop the check before event writes. Unsupported Lectio layouts pause synchronization rather than guessing ownership. The visible hold, teacher and room take precedence over a conflicting tooltip; conflicting hidden notes/homework and activity enrichment are omitted.
 
-These cases are covered with synthetic timetables and mocked Google Calendar responses. The reported student's authenticated Lectio page and live calendar have not been available for verification.
+Calendar reconciliation reads actual titles, descriptions, locations, times, cancellation colours and availability. A matching old fingerprint alone cannot hide incorrect calendar contents. Google writes carry available ETag preconditions and are guarded against connection changes.
+
+To review old incorrect modules, choose **Settings → Check calendar for repairs**. This reads the previous 12 weeks and the complete configured upcoming horizon (up to 12 weeks), showing the exact date range and each proposed addition, correction and removal. Previewing performs no calendar writes. **Apply reviewed repairs** re-reads Lectio and the calendar, rejects changed or expired reviews, and applies only the reviewed changes. Review tokens last ten minutes and are not persisted across background restarts; check again if the review expires. Only events marked as created by Lectio Sync are included. Unmarked private appointments are excluded even if returned by a calendar query. Events outside the displayed range are not repaired.
+
+Normal scheduled checks still require two valid missing observations before deleting a module. Explicitly reviewed repairs may remove confirmed obsolete managed modules immediately. An interrupted repair reports that some changes may have been applied; a fresh review reconciles the remainder without duplicate inserts. No calendar reset is needed.
+
+Automated coverage includes synthetic authenticated timetables, mocked Google and EventKit adapters, legacy wrong identities, stale fingerprints, moves, cancellations, private appointments, stale reviews and interrupted repairs. Rendered popup interactions are also tested with Chromium. The reported user's authenticated Lectio page and live calendar have not been available, so these checks do not establish that account's precise failure or confirm live provider behaviour.
 
 Requirements: Node.js 20.12 or later. Safari additionally requires macOS and Xcode.
 

@@ -1,7 +1,7 @@
 import { lectioIdentityKey } from "./account";
 import type { LectioAccount } from "./types";
 import browser from "webextension-polyfill";
-import { addWeeks, getFetchWeekOffsets, getIsoWeek, lectioWeekValue } from "./date";
+import { addWeeks, copenhagenDayStart, getFetchWeekOffsets, getIsoWeek, lectioWeekValue } from "./date";
 import { mapConcurrent } from "./concurrency";
 import { withBackgroundActivity } from "./background-activity";
 import { toCalendarEvent } from "./calendar-event";
@@ -36,6 +36,13 @@ interface SyncIdentity {
 }
 
 type StaleSyncError = SafeError & { [STALE_SYNC]: true };
+
+let maintenanceActive = false;
+export function acquireCalendarMaintenance(): () => void {
+  if (maintenanceActive || activeSync) throw new Error("A calendar check is already running. Wait for it to finish and try again.");
+  maintenanceActive = true;
+  return () => { maintenanceActive = false; };
+}
 
 let activeSync: Promise<SyncSummary> | undefined;
 let activeSyncCoversFullHorizon = false;
@@ -144,12 +151,22 @@ function weekWindow(baseMonday: Date, offsets: number[]) {
   const first = offsets[0] ?? 0;
   const last = offsets.at(-1) ?? first;
   return {
-    timeMin: addWeeks(baseMonday, first).toISOString(),
-    timeMax: addWeeks(baseMonday, last + 1).toISOString()
+    timeMin: copenhagenDayStart(addWeeks(baseMonday, first)),
+    timeMax: copenhagenDayStart(addWeeks(baseMonday, last + 1))
   };
 }
 
-async function fetchScheduleWeek(account: LectioAccount, weekDate: Date, fetchLectioPage: LectioPageFetcher): Promise<LectioEvent[]> {
+export function uniqueLectioEvents(events: LectioEvent[]): LectioEvent[] {
+  const unique = new Map<string, LectioEvent>();
+  for (const event of events) {
+    const previous = unique.get(event.sourceId);
+    if (previous && JSON.stringify(previous) !== JSON.stringify(event)) throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned conflicting versions of the same module. No calendar changes were made.");
+    unique.set(event.sourceId, event);
+  }
+  return [...unique.values()];
+}
+
+export async function fetchScheduleWeek(account: LectioAccount, weekDate: Date, fetchLectioPage: LectioPageFetcher): Promise<LectioEvent[]> {
   const params = new URLSearchParams({
     ...(account.teacherId !== undefined
       ? { type: "laerer", laererid: account.teacherId }
@@ -181,7 +198,7 @@ async function fetchScheduleWeek(account: LectioAccount, weekDate: Date, fetchLe
     try {
       // parse5 is substantial; initialize it only when a sync has HTML to parse.
       const { parseLectioSchedule } = await import("./parser");
-      const parsed = parseLectioSchedule(response.html, response.url);
+      const parsed = parseLectioSchedule(response.html, response.url || url, account);
       if (response.url) {
         const returned = new URL(response.url);
         const expected = new URL(url);
@@ -191,6 +208,12 @@ async function fetchScheduleWeek(account: LectioAccount, weekDate: Date, fetchLe
             returned.searchParams.get(key) !== expected.searchParams.get(key))) {
           throw new Error("Lectio returned a different timetable than requested.");
         }
+      }
+      const from = getIsoWeek(weekDate).monday.toISOString().slice(0, 10);
+      const through = addWeeks(getIsoWeek(weekDate).monday, 1).toISOString().slice(0, 10);
+      if (parsed.dates.some(date => !/^\d{4}-\d{2}-\d{2}$/.test(date) || date < from || date >= through)
+        || parsed.events.some(event => event.start.slice(0,10) < from || event.start.slice(0,10) >= through)) {
+        throw new Error("Lectio returned timetable contents for a different week.");
       }
       return parsed.events;
     } catch (error) {
@@ -228,7 +251,7 @@ function trustedActivityUrl(rawUrl: string | undefined, schoolId: string, source
 }
 
 async function fetchActivityDetails(event: LectioEvent, schoolId: string, fetchLectioPage: LectioPageFetcher): Promise<LectioEvent> {
-  if (!event.sourceId.startsWith("absid:")) return event;
+  if (event.metadataConflict || !event.sourceId.startsWith("absid:")) return event;
   const url = trustedActivityUrl(event.sourceUrl, schoolId, event.sourceId);
   if (!url) return event;
 
@@ -275,7 +298,7 @@ async function fetchActivityDetails(event: LectioEvent, schoolId: string, fetchL
   }
 }
 
-async function enrichActivityDetails(events: LectioEvent[], schoolId: string, fetchLectioPage: LectioPageFetcher): Promise<LectioEvent[]> {
+export async function enrichActivityDetails(events: LectioEvent[], schoolId: string, fetchLectioPage: LectioPageFetcher): Promise<LectioEvent[]> {
   return mapConcurrent(events, 8, (event) => fetchActivityDetails(event, schoolId, fetchLectioPage));
 }
 
@@ -378,6 +401,11 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
   let state = await getState();
   if (!state.lectioAccount) throw makeSafeError("LECTIO_AUTH_REQUIRED", "Connect Lectio first.");
   if (!state.googleCalendarId) throw makeSafeError("GOOGLE_AUTH_REQUIRED", "Connect Google Calendar first.");
+  if (state.lectioAccount.bindingVersion !== 1) {
+    const error = makeSafeError("LECTIO_IDENTITY_REQUIRED", "Confirm your personal Lectio timetable before synchronization. Open Lectio Sync and choose Verify timetable.");
+    await patchState({ status: "safe_error", lastError: error });
+    throw error;
+  }
   const lectioAccount = state.lectioAccount;
   let activeCalendarId = state.googleCalendarId;
   let identity = syncIdentity(state)!;
@@ -422,7 +450,7 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     ));
     const desiredSource = weeks.flat();
 
-    const uniqueDesiredSource = [...new Map(desiredSource.map((event) => [event.sourceId, event])).values()];
+    const uniqueDesiredSource = uniqueLectioEvents(desiredSource);
     if (uniqueDesiredSource.length > MAX_EVENTS_PER_SYNC) {
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned too many events in one synchronization.");
     }
@@ -480,7 +508,7 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     let summary: SyncSummary;
     calendarMutationStarted = true;
     try {
-      summary = await adapter.apply(activeCalendarId, reconciliation.operations);
+      summary = await adapter.apply(activeCalendarId, reconciliation.operations, () => assertSyncIdentity(identity, true));
     } catch (error) {
       if (__TARGET_BROWSER__ === "safari") throw error;
       const interrupted = errorFromUnknown(error);
@@ -541,6 +569,7 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
 }
 
 export function runSync(fullHorizon = false): Promise<SyncSummary> {
+  if (maintenanceActive) return Promise.reject(new Error("Calendar repair is running. Automatic sync will resume afterwards."));
   if (activeSync) {
     if (!fullHorizon || activeSyncCoversFullHorizon) return activeSync;
     if (queuedFullSync) return queuedFullSync;

@@ -1,3 +1,4 @@
+import { calendarContentMatches } from "./calendar-content";
 import type {
   CalendarEventInput,
   ManagedCalendarEvent,
@@ -39,15 +40,15 @@ export function reconcileEvents(
 
     if (!current) {
       operations.push({ kind: "insert", event });
-    } else if (current.fingerprint !== event.fingerprint || current.status === "cancelled") {
-      operations.push({ kind: "update", event, eventId: current.id });
+    } else if (current.fingerprint !== event.fingerprint || current.status === "cancelled" || !calendarContentMatches(event, current.content)) {
+      operations.push({ kind: "update", event, eventId: current.id, expectedEtag: current.etag });
     } else {
       operations.push({ kind: "noop", eventId: current.id, sourceId: event.sourceId });
     }
 
     for (const duplicate of matches) {
       if (duplicate !== current && duplicate.status !== "cancelled") {
-        operations.push({ kind: "delete", eventId: duplicate.id, sourceId: duplicate.sourceId });
+        operations.push({ kind: "delete", eventId: duplicate.id, sourceId: duplicate.sourceId, expectedEtag: duplicate.etag });
       }
     }
   }
@@ -61,7 +62,7 @@ export function reconcileEvents(
     const missingStreak = (previous?.missingStreak ?? 0) + 1;
 
     if (missingStreak >= DELETE_AFTER_MISSING_SYNCS) {
-      operations.push({ kind: "delete", eventId: current.id, sourceId: current.sourceId });
+      operations.push({ kind: "delete", eventId: current.id, sourceId: current.sourceId, expectedEtag: current.etag });
       continue;
     }
 

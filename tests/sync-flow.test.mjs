@@ -1,3 +1,4 @@
+import { schedulePage, fixedDate } from './helpers/lectio-response.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import vm from 'node:vm';
@@ -7,7 +8,7 @@ import { build } from 'esbuild';
 const STATE = 'lectioSyncStateV1';
 const CREDENTIAL = 'lectioSyncNativeBridgeCredentialV1';
 const alarm = 'lectio-sync-periodic';
-const account = { schoolId: '148', studentId: '42', connectedAt: '2026-09-01T00:00:00.000Z' };
+const account = { schoolId: '148', studentId: '42', bindingVersion: 1, connectedAt: '2026-09-01T00:00:00.000Z' };
 const schedule = `<table class="s2skema"><tr><td data-date="2026-09-30"><a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=123" data-tooltip="Mathematics&#10;30/9-2026 08:00 til 09:00&#10;Hold: 3x">Mathematics</a></td></tr></table>`;
 const bundle = await build({
   stdin: { contents: `import './src/background'; import { runSync, scheduleNextSync } from './src/core/sync-engine'; globalThis.testEngine = { runSync, scheduleNextSync };`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, write: false, format: 'iife', platform: 'browser',
@@ -62,7 +63,7 @@ async function harness(mode = 'none', options = {}) {
       throw new Error('Unexpected local app connection');
     }
     if (url.startsWith('https://www.lectio.dk')) {
-      const response = new Response(options.expired ? 'Log ind med MitID' : schedule);
+      const response = new Response(options.expired ? 'Log ind med MitID' : schedulePage(schedule, account, url));
       Object.defineProperty(response, 'url', { value: url });
       return response;
     }
@@ -82,7 +83,7 @@ async function harness(mode = 'none', options = {}) {
       return { token: 'fixture-token' };
     } },
     runtime: { getManifest: () => ({ oauth2: { client_id: '123456-test.apps.googleusercontent.com' } }) }
-  }, fetch, Response, Headers, URL, URLSearchParams, AbortSignal, TextEncoder, TextDecoder, crypto: webcrypto, atob, btoa, console,
+  }, Date: fixedDate(), fetch, Response, Headers, URL, URLSearchParams, AbortSignal, TextEncoder, TextDecoder, crypto: webcrypto, atob, btoa, console,
   setTimeout: (fn, ms) => { const timer = setTimeout(() => { timers.delete(timer); fn(); }, ms); timer.unref(); timers.add(timer); return timer; }, clearTimeout });
   vm.runInContext(bundle.outputFiles[0].text, context);
   const send = (message, sender = {}) => listeners.message(message, sender);
@@ -203,14 +204,14 @@ test('Silent sync preserves the Google verification explanation without calendar
   } finally { h.cleanup(); }
 });
 
-test('Account discovery schedules independent sync after an account change', async () => {
+test('Passive discovery cannot switch a confirmed account', async () => {
   const h = await harness();
   try {
     const url = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx';
     const result = await h.send({ type: 'LECTIO_PAGE_SEEN', url, studentId: '43' }, { url });
     assert.equal(result.ok, true, JSON.stringify(result.error));
     assert.ok(h.alarms.has(alarm));
-    assert.equal(h.data[STATE].lectioAccount.studentId, '43');
+    assert.equal(h.data[STATE].lectioAccount.studentId, '42');
   } finally { h.cleanup(); }
 });
 
@@ -282,8 +283,13 @@ test('Teacher discovery connects, switches identity safely, and rejects ambiguou
     const url = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx?type=laerer&laererid=42';
     h.data[STATE].sourceSnapshots = { old: { fingerprint: 'old', missingStreak: 1, lastSeenAt: account.connectedAt } };
     h.data[STATE].lastSuccessAt = account.connectedAt;
-    const result = await h.send({ type: 'LECTIO_PAGE_SEEN', url, teacherId: '42' }, { url });
+    delete h.data[STATE].lectioAccount.bindingVersion;
+    const result = await h.send({ type: 'LECTIO_PAGE_SEEN', url, teacherId: '42', identityEvidence: 'personal-navigation-v1' }, { url });
     assert.equal(result.ok, true);
+    assert.equal(h.data[STATE].lectioAccount.studentId, '42');
+    const candidate = (await h.send({ type: 'GET_POPUP_STATE' })).data.lectioCandidate;
+    assert.ok(candidate.token);
+    assert.equal((await h.send({ type: 'CONFIRM_LECTIO_ACCOUNT', token: candidate.token })).ok, true);
     assert.equal(h.data[STATE].lectioAccount.teacherId, '42');
     assert.equal(h.data[STATE].lectioAccount.studentId, undefined);
     assert.equal(h.data[STATE].lastSuccessAt, undefined);

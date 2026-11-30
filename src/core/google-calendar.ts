@@ -32,6 +32,14 @@ function delay(milliseconds: number): Promise<void> {
 interface GoogleEventResource {
   id: string;
   status?: string;
+  etag?: string;
+  summary?: string;
+  description?: string;
+  location?: string;
+  start?: { dateTime?: string; date?: string; timeZone?: string };
+  end?: { dateTime?: string; date?: string; timeZone?: string };
+  colorId?: string;
+  transparency?: string;
   extendedProperties?: { private?: Record<string, string> };
 }
 
@@ -330,6 +338,7 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
   async listManaged(calendarId: string, window: CalendarWindow): Promise<ManagedCalendarEvent[]> {
     const events: ManagedCalendarEvent[] = [];
     let pageToken: string | undefined;
+    const pageTokens = new Set<string>();
     do {
       const query = new URLSearchParams({
         privateExtendedProperty: "lectioSync=true",
@@ -338,7 +347,7 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
         timeMin: window.timeMin,
         timeMax: window.timeMax,
         maxResults: "2500",
-        fields: "nextPageToken,items(id,status,extendedProperties/private)"
+        fields: "nextPageToken,items(id,status,etag,summary,description,location,start,end,colorId,transparency,extendedProperties/private)"
       });
       if (pageToken) query.set("pageToken", pageToken);
       const response = await this.request<GoogleListResponse>(
@@ -347,10 +356,12 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
       for (const item of response.items ?? []) {
         const privateProperties = item.extendedProperties?.private;
         const sourceId = privateProperties?.sourceId;
-        if (!sourceId) continue;
+        if (!sourceId || privateProperties?.lectioSync !== "true") continue;
         events.push({
           id: item.id,
           sourceId,
+          etag: item.etag,
+          content: { summary: item.summary, description: item.description, location: item.location, start: item.start, end: item.end, colorId: item.colorId, transparency: item.transparency },
           fingerprint: privateProperties?.fingerprint,
           status: item.status,
           lectioStatus: privateProperties?.lectioStatus === "confirmed"
@@ -361,11 +372,13 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
         });
       }
       pageToken = response.nextPageToken;
+      if (events.length > 10_000 || pageToken && pageTokens.has(pageToken)) throw new GoogleApiError(502, "Calendar returned an incomplete or excessively large event listing. No changes were made.");
+      if (pageToken) pageTokens.add(pageToken);
     } while (pageToken);
     return events;
   }
 
-  async apply(calendarId: string, operations: ReconciliationOperation[]): Promise<SyncSummary> {
+  async apply(calendarId: string, operations: ReconciliationOperation[], beforeWrite?: () => Promise<void>): Promise<SyncSummary> {
     const summary: SyncSummary = {
       inserted: 0,
       updated: 0,
@@ -393,6 +406,7 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
             summary.unchanged += 1;
           } else if (operation.kind === "insert") {
             await waitForWriteSlot();
+            await beforeWrite?.();
             try {
               await this.request(`/calendars/${encodeURIComponent(calendarId)}/events?fields=id`, {
                 method: "POST",
@@ -401,18 +415,32 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
               summary.inserted += 1;
             } catch (error) {
               if (!(error instanceof GoogleApiError) || error.status !== 409) throw error;
-              await this.update(calendarId, operation.event.id, operation.event);
+              const current = await this.request<GoogleEventResource>(`/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(operation.event.id)}?fields=id,etag,status,extendedProperties/private`);
+              // Deleted records may retain only their ID. A deleted record with
+              // our deterministic account/source ID can be restored; an active
+              // unmarked event must always be left untouched.
+              const deletedOwnId = current.status === "cancelled" && current.id === operation.event.id;
+              const managedOwnSource = current.extendedProperties?.private?.lectioSync === "true"
+                && current.extendedProperties.private.sourceId === operation.event.sourceId;
+              if (!deletedOwnId && !managedOwnSource) {
+                throw new GoogleApiError(409, "An existing calendar event has the same identifier but is not this managed Lectio module. It was left untouched.");
+              }
+              await beforeWrite?.();
+              await this.update(calendarId, operation.event.id, operation.event, current.etag);
               summary.updated += 1;
             }
           } else if (operation.kind === "update") {
             await waitForWriteSlot();
-            await this.update(calendarId, operation.eventId, operation.event);
+            await beforeWrite?.();
+            await this.update(calendarId, operation.eventId, operation.event, operation.expectedEtag);
             summary.updated += 1;
           } else {
             await waitForWriteSlot();
+            await beforeWrite?.();
             try {
               await this.request(`/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(operation.eventId)}`, {
-                method: "DELETE"
+                method: "DELETE",
+                ...(operation.expectedEtag ? { headers: { "If-Match": operation.expectedEtag } } : {})
               });
             } catch (error) {
               // Another sync or the user may have deleted it since listing.
@@ -431,9 +459,10 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
     return summary;
   }
 
-  private async update(calendarId: string, eventId: string, event: CalendarEventInput): Promise<void> {
+  private async update(calendarId: string, eventId: string, event: CalendarEventInput, expectedEtag?: string): Promise<void> {
     await this.request(`/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}?fields=id`, {
       method: "PUT",
+      ...(expectedEtag ? { headers: { "If-Match": expectedEtag } } : {}),
       body: JSON.stringify(toGoogleResource(event))
     });
   }

@@ -14,7 +14,7 @@ export interface CalendarAdapter {
   ensureConnected(interactive: boolean, currentCalendarId?: string, calendarColor?: string): Promise<{ calendarId: string; calendarName: string }>;
   setColor(calendarId: string, calendarColor: string): Promise<void>;
   listManaged(calendarId: string, window: CalendarWindow): Promise<ManagedCalendarEvent[]>;
-  apply(calendarId: string, operations: ReconciliationOperation[]): Promise<SyncSummary>;
+  apply(calendarId: string, operations: ReconciliationOperation[], beforeWrite?: () => Promise<void>): Promise<SyncSummary>;
   disconnect(): Promise<void>;
 }
 
