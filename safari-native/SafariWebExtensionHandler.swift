@@ -41,7 +41,7 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                     do {
                         let calendar = try self.ensureCalendar(
                             currentIdentifier: message["currentCalendarId"] as? String,
-                            interactive: interactive, colorHex: calendarColor
+                            interactive: interactive, colorHex: calendarColor, owner: message["owner"] as? String
                         )
                         self.complete(context, data: [
                             "calendarId": calendar.calendarIdentifier,
@@ -92,6 +92,15 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
                     return result
                 }
                 return events
+            }
+
+        case "SET_COLOR":
+            withAuthorizedCalendar(context: context, message: message) { calendar in
+                guard let hex = message["calendarColor"] as? String, let color = self.calendarColor(from: hex) else {
+                    throw BridgeError("The calendar colour was invalid.")
+                }
+                try self.apply(color, to: calendar)
+                return true
             }
 
         case "APPLY_OPERATIONS":
@@ -181,17 +190,24 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         return status == .authorized
     }
 
-    private func ensureCalendar(currentIdentifier: String?, interactive: Bool, colorHex: String?) throws -> EKCalendar {
+    private func ensureCalendar(currentIdentifier: String?, interactive: Bool, colorHex: String?, owner: String? = nil) throws -> EKCalendar {
         Self.calendarCreationLock.lock()
         defer { Self.calendarCreationLock.unlock() }
         eventStore.refreshSourcesIfNecessary()
         let desiredColor = colorHex.flatMap(calendarColor(from:))
-        let storedIdentifier = UserDefaults.standard.string(forKey: ownedCalendarIdentifierKey)
-        for identifier in [storedIdentifier, currentIdentifier].compactMap({ $0 }) {
+        let ownerKey = owner.map { ownedCalendarIdentifierKey + "." + $0 }
+        let storedIdentifier = UserDefaults.standard.string(forKey: ownerKey ?? ownedCalendarIdentifierKey)
+        func remember(_ calendar: EKCalendar) {
+            UserDefaults.standard.set(calendar.calendarIdentifier, forKey: ownedCalendarIdentifierKey)
+            if let key = ownerKey { UserDefaults.standard.set(calendar.calendarIdentifier, forKey: key) }
+        }
+        // Never infer a new owner's destination from the previous login or a matching title.
+        let identifiers = owner == nil ? [currentIdentifier, storedIdentifier] : [storedIdentifier]
+        for identifier in identifiers.compactMap({ $0 }) {
             if let calendar = eventStore.calendar(withIdentifier: identifier),
                calendar.title == calendarName, isGoogleSource(calendar.source),
                calendar.allowsContentModifications, !calendar.isSubscribed {
-                UserDefaults.standard.set(calendar.calendarIdentifier, forKey: ownedCalendarIdentifierKey)
+                remember(calendar)
                 try apply(desiredColor, to: calendar)
                 return calendar
             }
@@ -204,14 +220,14 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
 
         // Search every Google source before creating anything in the first one.
         let existing = eventStore.calendars(for: .event).filter {
-            sourceIdentifiers.contains($0.source.sourceIdentifier)
+            owner == nil && sourceIdentifiers.contains($0.source.sourceIdentifier)
                 && $0.title == calendarName && $0.allowsContentModifications && !$0.isSubscribed
         }
         guard existing.count <= 1 else {
             throw BridgeError("Multiple Lectio calendars were found under Google. Keep the calendar containing your timetable and resolve the duplicates before reconnecting.")
         }
         if let calendar = existing.first {
-            UserDefaults.standard.set(calendar.calendarIdentifier, forKey: ownedCalendarIdentifierKey)
+            remember(calendar)
             try apply(desiredColor, to: calendar)
             return calendar
         }
@@ -221,6 +237,9 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             throw BridgeError("The saved Lectio calendar is temporarily unavailable. Refresh Apple Calendar and reconnect Lectio Sync before creating a replacement.")
         }
 
+        if owner != nil && (!interactive || sourceIdentifiers.count != 1) {
+            throw BridgeError("Connect your calendar manually with exactly one Google account enabled in Apple Calendar.")
+        }
         for sourceIdentifier in sourceIdentifiers {
             guard let source = eventStore.source(withIdentifier: sourceIdentifier) else { continue }
             let calendar = EKCalendar(for: .event, eventStore: eventStore)
@@ -229,13 +248,13 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             if #available(macOS 10.15, *), let desiredColor { calendar.cgColor = desiredColor }
             do {
                 try eventStore.saveCalendar(calendar, commit: true)
-                UserDefaults.standard.set(calendar.calendarIdentifier, forKey: ownedCalendarIdentifierKey)
+                remember(calendar)
                 return calendar
             } catch {
                 eventStore.reset()
             }
         }
-        throw BridgeError("Apple Calendar found your Google account, but none of its sources allow a Lectio calendar to be created. In Apple Calendar, create a calendar named ‘Lectio’ under Google, then try again.")
+        throw BridgeError("Apple Calendar could not create a dedicated Lectio calendar. Check write access to your Google account and retry.")
     }
 
     private func apply(_ color: CGColor?, to calendar: EKCalendar) throws {

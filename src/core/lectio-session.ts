@@ -21,6 +21,7 @@ export interface LectioDiscoveryResponse {
   studentId?: string;
   teacherId?: string;
   schoolName?: string;
+  displayName?: string;
 }
 
 export interface LectioPageResponse {

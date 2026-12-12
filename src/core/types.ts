@@ -13,10 +13,13 @@ export type LectioIdentity =
   | { studentId: string; teacherId?: never }
   | { teacherId: string; studentId?: never };
 
-export type LectioAccount = LectioIdentity & {
-  schoolId: string;
+export type LectioTimetableOwner = LectioIdentity & { schoolId: string };
+
+export type LectioAccount = LectioTimetableOwner & {
   schoolName?: string;
+  displayName?: string;
   bindingVersion?: 1;
+  personalTimetable?: true;
   connectedAt: string;
 };
 
@@ -36,6 +39,7 @@ export interface ExtensionState {
   lectioAccount?: LectioAccount;
   googleCalendarId?: string;
   googleCalendarName?: string;
+  calendarReconnectRequired?: true;
   status: SyncStatus;
   lastAttemptAt?: string;
   lastSuccessAt?: string;
@@ -126,6 +130,8 @@ export interface LectioCandidate {
   studentId?: string;
   teacherId?: string;
   schoolName?: string;
+  displayName?: string;
+  personalTimetable?: true;
 }
 
 export interface RepairChange {
@@ -176,7 +182,7 @@ export type RuntimeMessage =
   | { type: "CONFIRM_LECTIO_ACCOUNT"; token: string }
   | { type: "PREVIEW_REPAIR" }
   | { type: "APPLY_REPAIR"; token: string }
-  | { type: "LECTIO_PAGE_SEEN"; url: string; studentId?: string; teacherId?: string; schoolName?: string; identityEvidence?: string }
+  | { type: "LECTIO_PAGE_SEEN"; url: string; studentId?: string; teacherId?: string; schoolName?: string; displayName?: string; identityEvidence?: string }
   | { type: "CONNECT_GOOGLE"; calendarId?: string }
   | { type: "SYNC_NOW" }
   | { type: "CHECK_LECTIO" }

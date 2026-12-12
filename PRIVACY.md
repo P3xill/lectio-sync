@@ -4,10 +4,10 @@ Lectio Sync has no analytics, advertising, telemetry, crash-reporting service, o
 
 ## Stored locally
 
-- Lectio school ID, student or teacher ID, optional school name, connection time, and whether the personal timetable binding was explicitly confirmed.
+- Lectio school ID, student or teacher ID, optional school and account display names, connection time, and whether the personal timetable binding was explicitly confirmed. The account display name is read from the verified timetable heading and used only in the extension UI.
 - Sync settings, last attempt/success/error timestamps, and the boundary through which complete timetable coverage was confirmed.
 - Event source IDs, non-reversible content fingerprints, missing counters, and rotation state used for safe reconciliation.
-- The identifier and display name of the dedicated calendar.
+- The identifier and display name of the dedicated calendar, plus a local hash of the school and timetable identity to keep calendar destinations separate.
 - In Firefox only, a revocable Google OAuth refresh token needed to continue synchronization after the browser or extension background context restarts.
 
 The extension does not store Lectio page HTML, MitID data, Lectio cookies, Google passwords, or long-lived Google access tokens. Chrome and Brave leave token storage to the browser's Identity API. Firefox keeps its refresh token in local extension storage and caches its short-lived access token only in memory.

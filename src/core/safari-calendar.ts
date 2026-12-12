@@ -29,9 +29,9 @@ export class SafariCalendarAdapter implements CalendarAdapter {
     return response.data;
   }
 
-  ensureConnected(interactive: boolean, currentCalendarId?: string, calendarColor?: string): Promise<{ calendarId: string; calendarName: string }> {
+  ensureConnected(interactive: boolean, currentCalendarId?: string, calendarColor?: string, owner?: string): Promise<{ calendarId: string; calendarName: string }> {
     const generation = connectionGeneration;
-    const key = JSON.stringify([generation, interactive, currentCalendarId, calendarColor]);
+    const key = JSON.stringify([generation, interactive, currentCalendarId, calendarColor, owner]);
     const pending = pendingConnections.get(key);
     if (pending) return pending;
     const assertCurrent = () => {
@@ -39,7 +39,7 @@ export class SafariCalendarAdapter implements CalendarAdapter {
     };
     const request = connectionQueue.then(async () => {
       assertCurrent();
-      const connected = await this.send<CalendarConnection>("ENSURE_CALENDAR", { interactive, currentCalendarId, calendarColor });
+      const connected = await this.send<CalendarConnection>("ENSURE_CALENDAR", { interactive, currentCalendarId, calendarColor, owner });
       assertCurrent();
       return connected;
     }).finally(() => {
@@ -51,7 +51,7 @@ export class SafariCalendarAdapter implements CalendarAdapter {
   }
 
   async setColor(calendarId: string, calendarColor: string): Promise<void> {
-    await this.ensureConnected(false, calendarId, calendarColor);
+    await this.send("SET_COLOR", { calendarId, calendarColor });
   }
 
   listManaged(calendarId: string, window: CalendarWindow): Promise<ManagedCalendarEvent[]> {

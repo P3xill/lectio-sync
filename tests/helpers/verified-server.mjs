@@ -1,7 +1,7 @@
 import { compileFixture, fixture, account } from './performance-fixture.mjs';
 import { schedulePage } from './lectio-response.mjs';
 
-export const personalUrl = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx?type=elev&elevid=42';
+export const personalUrl = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx';
 export const bioBrick = `<table class="s2skema"><tr><td data-date="2026-09-30"><a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=123" data-tooltip="Biology&#10;30/9-2026 08:00 til 09:00&#10;Hold: 23 Bi-v/2&#10;Lærer: AA&#10;Lokale: 30">Biology</a></td></tr></table>`;
 export const envelope = (url, html = bioBrick) => schedulePage(html, account, url);
 

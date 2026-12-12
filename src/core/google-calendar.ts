@@ -13,13 +13,17 @@ import {
   getFirefoxGoogleToken,
   invalidateFirefoxAccessToken
 } from "./firefox-oauth";
-import type { CalendarEventInput, ManagedCalendarEvent, ReconciliationOperation, SyncSummary } from "./types";
+import { lectioIdentityKey } from "./account";
+import { fingerprint, stableGoogleEventId } from "./crypto";
+import { mapConcurrent } from "./concurrency";
+import type { LectioTimetableOwner, CalendarEventInput, ManagedCalendarEvent, ReconciliationOperation, SyncSummary } from "./types";
 
 const API_ROOT = "https://www.googleapis.com/calendar/v3";
 const GOOGLE_OAUTH_CLIENT_ID_PATTERN = /^\d{6,}-[a-z0-9_-]+\.apps\.googleusercontent\.com$/iu;
 const WRITE_INTERVAL_MS = 175;
 const RATE_LIMIT_RETRY_DELAYS_MS = [350, 700, 1_400];
 const OWNED_CALENDAR_KEY = "lectioSyncOwnedGoogleCalendarV1";
+const RECONNECTED_CALENDAR_KEY = "lectioSyncReconnectedCalendarV1";
 let calendarConnectionQueue: Promise<unknown> = Promise.resolve();
 let authorizationGeneration = 0;
 let interactiveTokenRequest: Promise<string> | undefined;
@@ -74,6 +78,12 @@ function googleAuthenticationError(error: unknown): GoogleApiError {
   if (/has not completed.*(?:Google )?verification|app.*(?:in testing|being tested)|only.*(?:approved|developer-approved) testers/iu.test(detail)) {
     return new GoogleApiError(401,
       "Google blocked access to Lectio Sync because the app is in testing or has not completed verification. Contact Lectio Sync support; the developer must enable access in Google Cloud before you can connect."
+    );
+  }
+  if (/\bredirect_uri_mismatch\b/iu.test(detail)) {
+    return new GoogleApiError(401,
+      "Google Calendar rejected this build’s sign-in callback. Use the store version or a test build with a Google OAuth client registered for its extension ID.",
+      "redirect_uri_mismatch"
     );
   }
   if (/\baccess_denied\b/iu.test(detail)) {
@@ -171,7 +181,33 @@ async function invalidateGoogleToken(token: string): Promise<void> {
   }
 }
 
+export class CalendarOwnerMismatch extends Error {
+  readonly code = "GOOGLE_AUTH_REQUIRED";
+  readonly occurredAt = new Date().toISOString();
+  constructor() {
+    super("Kalenderen indeholder Lectio-aftaler, der ikke kan knyttes til dit skema. Forbind en ny kalender.");
+  }
+}
+
+// Source IDs can be shared across classmates. Google event IDs also encode
+// the school, role and person, including on installations predating this check.
+export async function verifyGoogleOwner(account: LectioTimetableOwner, events: ManagedCalendarEvent[]): Promise<void> {
+  await mapConcurrent(events, 16, async event => {
+    const expected = await stableGoogleEventId(account.schoolId, lectioIdentityKey(account), event.sourceId);
+    if (event.id !== expected) {
+      throw new CalendarOwnerMismatch();
+    }
+  });
+}
+
 export class GoogleCalendarAdapter implements CalendarAdapter {
+  constructor(private readonly account?: LectioTimetableOwner) {}
+
+  async forgetDestination(calendarId: string): Promise<void> {
+    const cache = await browser.storage.local.get([OWNED_CALENDAR_KEY]);
+    if (cache[OWNED_CALENDAR_KEY] === calendarId) await browser.storage.local.remove(RECONNECTED_CALENDAR_KEY);
+  }
+
   private tokenRequest: Promise<string> | undefined;
   private tokenRecovery: { rejectedToken: string; request: Promise<string> } | undefined;
 
@@ -200,11 +236,12 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
     return request;
   }
 
-  private async request<T>(path: string, init: RequestInit = {}, interactive = false): Promise<T> {
+  private async request<T>(path: string, init: RequestInit = {}, interactive = false, beforeDispatch?: () => Promise<void>): Promise<T> {
     let token = await this.token(interactive);
     let authenticationRetried = false;
     let rateLimitAttempt = 0;
     for (;;) {
+      if (beforeDispatch) await beforeDispatch();
       const response = await fetch(`${API_ROOT}${path}`, {
         ...init,
         headers: {
@@ -250,9 +287,9 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
     }
   }
 
-  ensureConnected(interactive: boolean, currentCalendarId?: string, calendarColor?: string): Promise<{ calendarId: string; calendarName: string }> {
+  ensureConnected(interactive: boolean, currentCalendarId?: string, calendarColor?: string, reconnectedOwner?: string): Promise<{ calendarId: string; calendarName: string }> {
     // Connections can come from separate adapter instances (popup and sync).
-    const pending = calendarConnectionQueue.then(() => this.ensureCalendar(interactive, currentCalendarId, calendarColor));
+    const pending = calendarConnectionQueue.then(() => this.ensureCalendar(interactive, currentCalendarId, calendarColor, reconnectedOwner));
     calendarConnectionQueue = pending.catch(() => undefined);
     return pending;
   }
@@ -265,22 +302,41 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
     }
     const pending = calendarConnectionQueue.then(async () => {
       await this.verifyEventAccess(calendarId, interactive);
-      await browser.storage.local.set({ [OWNED_CALENDAR_KEY]: calendarId });
+      const owner = this.account && await fingerprint([this.account.schoolId, lectioIdentityKey(this.account)]);
+      await this.rememberDestination(calendarId, owner);
       return { calendarId, calendarName: "Lectio" };
     });
     calendarConnectionQueue = pending.catch(() => undefined);
     return pending;
   }
 
+  private async rememberDestination(calendarId: string, owner?: string): Promise<void> {
+    await browser.storage.local.set({
+      [OWNED_CALENDAR_KEY]: calendarId,
+      ...(owner ? { [RECONNECTED_CALENDAR_KEY]: JSON.stringify([owner, calendarId]) } : {})
+    });
+  }
+
   private async verifyEventAccess(calendarId: string, interactive: boolean): Promise<void> {
+    if (this.account) {
+      // Recovery can point at a calendar with no events in the current horizon.
+      // Check all managed IDs before saving it or changing its colour.
+      await verifyGoogleOwner(this.account, await this.listManaged(calendarId, undefined, interactive));
+      return;
+    }
     // Verify the capability we need. Calendar metadata endpoints can reject
     // calendar.app.created credentials even when event access succeeds.
     await this.request(`/calendars/${encodeURIComponent(calendarId)}/events?maxResults=1&fields=kind`, {}, interactive);
   }
 
-  private async ensureCalendar(interactive: boolean, currentCalendarId?: string, calendarColor?: string): Promise<{ calendarId: string; calendarName: string }> {
-    const stored = (await browser.storage.local.get(OWNED_CALENDAR_KEY))[OWNED_CALENDAR_KEY];
-    const identifiers = [...new Set([currentCalendarId, typeof stored === "string" ? stored : undefined])];
+  private async ensureCalendar(interactive: boolean, currentCalendarId?: string, calendarColor?: string, reconnectedOwner?: string): Promise<{ calendarId: string; calendarName: string }> {
+    const cache = await browser.storage.local.get([OWNED_CALENDAR_KEY, RECONNECTED_CALENDAR_KEY]);
+    const stored = cache[OWNED_CALENDAR_KEY];
+    // After an owner change, the old calendar can only be chosen explicitly.
+    // Retry an earlier creation for this owner if a subsequent setup step failed.
+    const reuseStored = typeof stored === "string" && (!reconnectedOwner
+      || cache[RECONNECTED_CALENDAR_KEY] === JSON.stringify([reconnectedOwner, stored]));
+    const identifiers = [...new Set([currentCalendarId, reuseStored ? stored as string : undefined])];
     for (const identifier of identifiers) {
       if (!identifier) continue;
       try {
@@ -289,7 +345,7 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
         if (!(error instanceof GoogleApiError) || (error.status !== 404 && error.status !== 410)) throw error;
         continue;
       }
-      await browser.storage.local.set({ [OWNED_CALENDAR_KEY]: identifier });
+      await this.rememberDestination(identifier, reconnectedOwner);
       if (calendarColor && identifier !== currentCalendarId) await this.setInitialColor(identifier, calendarColor);
       return { calendarId: identifier, calendarName: "Lectio" };
     }
@@ -300,7 +356,7 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
     }, interactive);
     // Persist ownership before optional colour writes: a failed PATCH must not
     // cause the next connection attempt to POST another calendar.
-    await browser.storage.local.set({ [OWNED_CALENDAR_KEY]: calendar.id });
+    await this.rememberDestination(calendar.id, reconnectedOwner);
     if (calendarColor) await this.setInitialColor(calendar.id, calendarColor);
     return { calendarId: calendar.id, calendarName: "Lectio" };
   }
@@ -335,7 +391,7 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
     );
   }
 
-  async listManaged(calendarId: string, window: CalendarWindow): Promise<ManagedCalendarEvent[]> {
+  async listManaged(calendarId: string, window?: CalendarWindow, interactive = false): Promise<ManagedCalendarEvent[]> {
     const events: ManagedCalendarEvent[] = [];
     let pageToken: string | undefined;
     const pageTokens = new Set<string>();
@@ -343,15 +399,15 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
       const query = new URLSearchParams({
         privateExtendedProperty: "lectioSync=true",
         showDeleted: "true",
-        singleEvents: "true",
-        timeMin: window.timeMin,
-        timeMax: window.timeMax,
+        singleEvents: window ? "true" : "false",
+        ...(window ? { timeMin: window.timeMin, timeMax: window.timeMax } : {}),
         maxResults: "2500",
-        fields: "nextPageToken,items(id,status,etag,summary,description,location,start,end,colorId,transparency,extendedProperties/private)"
+        fields: window ? "nextPageToken,items(id,status,etag,summary,description,location,start,end,colorId,transparency,extendedProperties/private)"
+          : "nextPageToken,items(id,extendedProperties/private)"
       });
       if (pageToken) query.set("pageToken", pageToken);
       const response = await this.request<GoogleListResponse>(
-        `/calendars/${encodeURIComponent(calendarId)}/events?${query}`
+        `/calendars/${encodeURIComponent(calendarId)}/events?${query}`, {}, interactive
       );
       for (const item of response.items ?? []) {
         const privateProperties = item.extendedProperties?.private;
@@ -372,7 +428,7 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
         });
       }
       pageToken = response.nextPageToken;
-      if (events.length > 10_000 || pageToken && pageTokens.has(pageToken)) throw new GoogleApiError(502, "Calendar returned an incomplete or excessively large event listing. No changes were made.");
+      if (events.length > 10_000 || pageTokens.size >= 100 || pageToken && pageTokens.has(pageToken)) throw new GoogleApiError(502, "Calendar returned an incomplete or excessively large event listing. No changes were made.");
       if (pageToken) pageTokens.add(pageToken);
     } while (pageToken);
     return events;
@@ -406,12 +462,11 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
             summary.unchanged += 1;
           } else if (operation.kind === "insert") {
             await waitForWriteSlot();
-            await beforeWrite?.();
             try {
               await this.request(`/calendars/${encodeURIComponent(calendarId)}/events?fields=id`, {
                 method: "POST",
                 body: JSON.stringify(toGoogleResource(operation.event))
-              });
+              }, false, beforeWrite);
               summary.inserted += 1;
             } catch (error) {
               if (!(error instanceof GoogleApiError) || error.status !== 409) throw error;
@@ -425,23 +480,20 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
               if (!deletedOwnId && !managedOwnSource) {
                 throw new GoogleApiError(409, "An existing calendar event has the same identifier but is not this managed Lectio module. It was left untouched.");
               }
-              await beforeWrite?.();
-              await this.update(calendarId, operation.event.id, operation.event, current.etag);
+              await this.update(calendarId, operation.event.id, operation.event, current.etag, beforeWrite);
               summary.updated += 1;
             }
           } else if (operation.kind === "update") {
             await waitForWriteSlot();
-            await beforeWrite?.();
-            await this.update(calendarId, operation.eventId, operation.event, operation.expectedEtag);
+            await this.update(calendarId, operation.eventId, operation.event, operation.expectedEtag, beforeWrite);
             summary.updated += 1;
           } else {
             await waitForWriteSlot();
-            await beforeWrite?.();
             try {
               await this.request(`/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(operation.eventId)}`, {
                 method: "DELETE",
                 ...(operation.expectedEtag ? { headers: { "If-Match": operation.expectedEtag } } : {})
-              });
+              }, false, beforeWrite);
             } catch (error) {
               // Another sync or the user may have deleted it since listing.
               // Google's 410 on DELETE means the desired state is already met.
@@ -459,12 +511,12 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
     return summary;
   }
 
-  private async update(calendarId: string, eventId: string, event: CalendarEventInput, expectedEtag?: string): Promise<void> {
+  private async update(calendarId: string, eventId: string, event: CalendarEventInput, expectedEtag?: string, beforeWrite?: () => Promise<void>): Promise<void> {
     await this.request(`/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}?fields=id`, {
       method: "PUT",
       ...(expectedEtag ? { headers: { "If-Match": expectedEtag } } : {}),
       body: JSON.stringify(toGoogleResource(event))
-    });
+    }, false, beforeWrite);
   }
 
   async disconnect(): Promise<void> {

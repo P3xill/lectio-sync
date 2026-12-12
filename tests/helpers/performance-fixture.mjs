@@ -5,14 +5,16 @@ import { build } from 'esbuild';
 import { resolve } from 'node:path';
 
 export const STATE_KEY = 'lectioSyncStateV1';
-export const account = { schoolId: '148', studentId: '42', bindingVersion: 1, connectedAt: '2026-09-01T00:00:00.000Z' };
+export const account = { schoolId: '148', studentId: '42', bindingVersion: 1, personalTimetable: true, connectedAt: '2026-09-01T00:00:00.000Z' };
 export const schedule = `<table class="s2skema"><tr><td data-date="2026-09-30"><a class="s2skemabrik" href="/lectio/148/aktivitet/aktivitetinfo2.aspx?absid=123" data-tooltip="Mathematics&#10;30/9-2026 08:00 til 09:00&#10;Hold: 3x">Mathematics</a></td></tr></table>`;
-export const activity = `<div id="NiceFeaturesForAktivitetDialog"><h1 id="activity-title">Matrices</h1><p id="activity-note">Read chapter 2</p></div>`;
+export const activity = `<div id="NiceFeaturesForAktivitetDialog"><div><b>Hold:</b><span>3x</span></div><h1 id="activity-title">Matrices</h1><p id="activity-note">Read chapter 2</p></div>`;
 
 export async function compileFixture(root = 'src', target = 'chrome', options = {}) {
   const modules = ['reconcile', 'parser', 'storage', 'calendar-event', 'calendar-adapter', 'crypto', 'google-calendar', 'safari-calendar', 'lectio-session', 'sync-engine', 'date', 'repair', 'calendar-content'];
   if (root === 'src') modules.push('concurrency', 'brave-oauth', 'firefox-oauth');
-  const contents = options.startup ? `import ${JSON.stringify(resolve(root, "background.ts"))};` : modules.map((name, i) => `import * as m${i} from ${JSON.stringify(resolve(root, 'core', name + '.ts'))};`).join('\n')
+  const contents = options.content || options.startup
+    ? `import ${JSON.stringify(resolve(root, options.content ? "content.ts" : "background.ts"))};`
+    : modules.map((name, i) => `import * as m${i} from ${JSON.stringify(resolve(root, 'core', name + '.ts'))};`).join('\n')
     + `\nglobalThis.api = Object.assign({}, ${modules.map((_, i) => 'm' + i).join(',')});`;
   const bundle = await build({ stdin: { contents, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, write: false, format: 'iife', platform: 'browser', minify: Boolean(options.startup),
     define: { __TARGET_BROWSER__: JSON.stringify(target), __CHROMIUM_OAUTH_MODE__: JSON.stringify(options.oauthMode ?? 'chrome'), __GOOGLE_FIREFOX_OAUTH_CLIENT_ID__: JSON.stringify(options.firefoxClientId ?? 'fixture'), __GOOGLE_FIREFOX_OAUTH_CLIENT_SECRET__: '"fixture"', __GOOGLE_BRAVE_OAUTH_CLIENT_ID__: JSON.stringify(options.braveClientId ?? 'fixture') },
@@ -27,22 +29,24 @@ export async function compileFixture(root = 'src', target = 'chrome', options = 
 export function fixture(bundle, options = {}) {
   const state = { status: 'healthy', lectioAccount: account, googleCalendarId: 'calendar', settings: { horizonWeeks: 8 }, sourceSnapshots: {}, ...options.state };
   const data = { [STATE_KEY]: structuredClone(state) };
+  const activeLectioAccount = options.sessionLectioAccount ?? state.lectioAccount ?? account;
   const counts = { tabs: 0, tokens: 0, gets: 0, sets: 0, native: 0, active: 0, maxActive: 0 };
   const requests = [];
   const events = [];
   const event = { addListener() {} };
   let messageHandler;
+  let tabUpdatedHandler;
   const browser = {
-    storage: { local: {
+    storage: { session: options.session, local: {
       get: async () => { counts.gets++; return structuredClone(data); },
       set: async (values) => { counts.sets++; Object.assign(data, structuredClone(values)); },
       remove: async (key) => { delete data[key]; }
     } },
     tabs: {
-      onRemoved: event, onUpdated: event,
+      onRemoved: event, onUpdated: { addListener: handler => { tabUpdatedHandler = handler; } },
       update: async (id) => ({id}), create: async () => ({id:1}),
       query: async () => { counts.tabs++; return options.tabs ?? [{ id: 1, url: 'https://www.lectio.dk/lectio/148/SkemaNy.aspx' }]; },
-      sendMessage: async (id, message) => options.sendMessage ? options.sendMessage(id, message) : ({ status: 200, ok: true, type: 'basic', url: message.url, html: message.url.includes('/aktivitet/') ? activity : schedulePage(schedule, state.lectioAccount, message.url) })
+      sendMessage: async (id, message) => options.sendMessage ? options.sendMessage(id, message) : ({ status: 200, ok: true, type: 'basic', url: message.url, html: message.url.includes('/aktivitet/') ? activity : schedulePage(schedule, activeLectioAccount, message.url) })
     },
     windows: { update: async () => ({}) },
     alarms: { onAlarm: event, clear: async () => {}, create: async () => {} },
@@ -54,7 +58,7 @@ export function fixture(bundle, options = {}) {
     if (options.fetch) {
       const response = await options.fetch(url, init, { data, counts, events });
       if (!options.rawLectio && url.startsWith('https://www.lectio.dk') && !url.includes('/aktivitet/') && response.ok) {
-        const wrapped = new Response(schedulePage(await response.text(), state.lectioAccount, url), { status: response.status, headers: response.headers });
+        const wrapped = new Response(schedulePage(await response.text(), activeLectioAccount, url), { status: response.status, headers: response.headers });
         Object.defineProperty(wrapped, 'url', { value: response.url || url });
         return wrapped;
       }
@@ -64,7 +68,7 @@ export function fixture(bundle, options = {}) {
       counts.active++; counts.maxActive = Math.max(counts.maxActive, counts.active);
       try {
         if (options.latency) await new Promise(resolve => setTimeout(resolve, options.latency));
-        const response = new Response(url.includes('/aktivitet/') ? activity : schedulePage(schedule, state.lectioAccount, url));
+        const response = new Response(url.includes('/aktivitet/') ? activity : schedulePage(schedule, activeLectioAccount, url));
         Object.defineProperty(response, 'url', { value: url });
         return response;
       } finally { counts.active--; }
@@ -82,5 +86,9 @@ export function fixture(bundle, options = {}) {
   if (options.chromeIdentity) Object.assign(context.chrome.identity, options.chromeIdentity);
   if (options.browserIdentity) browser.identity = options.browserIdentity;
   vm.runInContext(bundle, context);
-  return { api: context.api, data, counts, requests, events, browser, send: (message, sender = {}) => messageHandler(message, sender) };
+  return {
+    api: context.api, data, counts, requests, events, browser,
+    send: (message, sender = {}) => messageHandler(message, sender),
+    tabUpdated: (...args) => tabUpdatedHandler(...args)
+  };
 }

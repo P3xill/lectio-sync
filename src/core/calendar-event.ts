@@ -9,7 +9,15 @@ export async function toCalendarEvent(
   settings: SyncSettings
 ): Promise<CalendarEventInput> {
   const cancelled = source.status === "cancelled";
-  const baseSummary = settings.includeTitle ? source.title : source.className ?? "Lectio module";
+  // Lectio sometimes uses the combined class/teacher/room row as the title.
+  // Honour field preferences even when no separate activity title exists.
+  const row = source.title.split(/\s*[•·]\s*/u);
+  const isMetadata = row.length === 3 && row[0] === source.className
+    && row[1] === source.teacher && row[2] === source.location;
+  const title = isMetadata && (!settings.includeClass || !settings.includeTeacher)
+    ? [settings.includeClass && source.className, settings.includeTeacher && source.teacher, source.location].filter(Boolean).join(" • ")
+    : source.title === source.className && !settings.includeClass ? undefined : source.title;
+  const baseSummary = (settings.includeTitle && title) || (settings.includeClass && source.className) || "Lectio module";
   const summary = cancelled ? `AFLYST · ${baseSummary}` : baseSummary;
   const descriptionLines = [
     settings.includeDescription && source.note ? `Description:\n${source.note}` : undefined,

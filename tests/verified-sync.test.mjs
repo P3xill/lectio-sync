@@ -6,7 +6,7 @@ import { verifiedServer, envelope, bioBrick, personalUrl } from './helpers/verif
 const bundle = await compileFixture();
 const startup = await compileFixture('src', 'chrome', { startup: true });
 const sender = { url: personalUrl };
-const seen = (studentId = '42') => ({ type: 'LECTIO_PAGE_SEEN', url: personalUrl, studentId, identityEvidence: 'personal-navigation-v1' });
+const seen = (studentId = '42') => ({ type: 'LECTIO_PAGE_SEEN', url: personalUrl, studentId, identityEvidence: 'personal-timetable-v1' });
 
 for (const bindingVersion of [undefined, 0, 2, '1']) {
   test(`Legacy/invalid binding ${bindingVersion} cannot synchronize before explicit verification`, async () => {
@@ -25,8 +25,27 @@ test('Passive discovery, including another student, never changes a confirmed co
   assert.equal((await h.send({ type: 'GET_POPUP_STATE' })).data.lectioCandidate, undefined);
 });
 
-test('An old wrong student requires a personal-navigation candidate and one-use explicit confirmation', async () => {
-  const h = fixture(startup, { state: { lectioAccount: { ...account, studentId: '99', bindingVersion: undefined }, fullSyncThrough: '2027-01-01T00:00:00.000Z' } });
+test('Sync uses the signed-in timetable without an identity query and verifies the owner on every response', async () => {
+  let contextCard = 'S42';
+  const h = await verifiedServer(bundle, {
+    state: { lectioAccount: { ...account, personalTimetable: true } },
+    schedule: rawUrl => {
+      const request = new URL(rawUrl);
+      assert.deepEqual([...request.searchParams.keys()], ['week']);
+      const table = envelope(rawUrl).match(/<table[\s\S]*<\/table>/)[0];
+      return `<form id="aspnetForm" action="./SkemaNy.aspx">
+        <div id="s_m_HeaderContent_MainTitle" data-lectioContextCard="${contextCard}">Skema</div>${table}</form>`;
+    }
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  const writes = h.writes().length;
+  contextCard = 'S99';
+  await assert.rejects(h.api.runSync(true), error => error.code === 'LECTIO_UNEXPECTED_PAGE');
+  assert.equal(h.writes().length, writes);
+});
+
+test('An old wrong student requires a signed-in timetable candidate and one-use explicit confirmation', async () => {
+  const h = fixture(startup, { sessionLectioAccount: account, state: { lectioAccount: { ...account, studentId: '99', bindingVersion: 1, personalTimetable: undefined }, fullSyncThrough: '2027-01-01T00:00:00.000Z' } });
   await h.send({ ...seen(), identityEvidence: undefined }, sender);
   assert.equal((await h.send({ type: 'GET_POPUP_STATE' })).data.lectioCandidate, undefined);
   await h.send(seen(), sender);
@@ -38,6 +57,8 @@ test('An old wrong student requires a personal-navigation candidate and one-use 
   assert.equal((await h.send({ type: 'CONFIRM_LECTIO_ACCOUNT', token: candidate.token })).ok, true);
   assert.equal(h.data[STATE_KEY].lectioAccount.studentId, '42');
   assert.equal(h.data[STATE_KEY].lectioAccount.bindingVersion, 1);
+  assert.equal(h.data[STATE_KEY].googleCalendarId, undefined);
+  assert.equal(h.data[STATE_KEY].calendarReconnectRequired, true);
   assert.equal(h.data[STATE_KEY].fullSyncThrough, undefined);
   assert.equal((await h.send({ type: 'CONFIRM_LECTIO_ACCOUNT', token: candidate.token })).ok, false);
 });
@@ -63,14 +84,17 @@ for (const after of ['expires', 'disconnects']) {
 }
 
 for (const [label, change] of [
-  ['personal identity differs', html => html.replace('elevid=42', 'elevid=99')],
-  ['displayed owner differs', html => html.replace('action="https://www.lectio.dk/lectio/148/SkemaNy.aspx?type=elev&amp;elevid=42"', 'action="https://www.lectio.dk/lectio/148/SkemaNy.aspx?type=elev&amp;elevid=99"')],
-  ['personal navigation missing', html => html.replace(/<nav>[\s\S]*?<\/nav>/, '')],
+  ['classmate header', html => html.replace('="S42"', '="S99"')],
+  ['teacher header with the same numeric ID', html => html.replace('="S42"', '="T42"')],
+  ['personal heading missing', html => html.replace(/<div[^>]*>Skema<\/div>/, '')],
   ['empty form action cannot inherit requested identity', html => html.replace(/action="[^"]+"/, 'action=""')],
-  ['fragment navigation cannot prove personal identity', html => html.replace(/href="[^"]+"/, 'href="#skema"')],
-  ['displayed owner missing', html => html.replace(/<form[^>]*>/, '')],
-  ['conflicting personal links', html => html + '<a href="/lectio/148/SkemaNy.aspx?type=elev&amp;elevid=99">Skema</a>'],
-  ['stale week in body despite correct URL', () => envelope(personalUrl + '&week=402026')],
+  ['identity-bearing form action', html => html.replace('action="./SkemaNy.aspx"', 'action="./SkemaNy.aspx?elevid=99"')],
+  ['wrong-school form action', html => html.replace('action="./SkemaNy.aspx"', 'action="/lectio/149/SkemaNy.aspx"')],
+  ['timetable form missing', html => html.replace(/<form[^>]*>/, '')],
+  ['duplicate owner headings', html => html + '<div id="s_m_HeaderContent_MainTitle" data-lectiocontextcard="S99">Skema</div>'],
+  ['duplicate timetable forms', html => html + '<form id="aspnetForm" action="./SkemaNy.aspx"></form>'],
+  ['detached owner heading', html => html.replace(/(<div[^>]*>Skema<\/div>)/, '').replace('</form>', '</form><div id="s_m_HeaderContent_MainTitle" data-lectiocontextcard="S42">Skema</div>')],
+  ['stale week in body despite correct URL', () => envelope(personalUrl + '?week=402026')],
   ['login expired', () => 'Log ind med MitID'],
   ['malformed brick', html => html.replace('08:00 til 09:00', '08:00 til 07:00')]
 ]) {
@@ -110,7 +134,7 @@ test('All-day corruption is corrected and offset/millisecond-equivalent times do
 
 test('Repair previews old physics, missing biology and private appointments without writing, applies once, then is idempotent', async () => {
   const h = await verifiedServer(bundle);
-  const old = await h.resource({id:'old-physics', summary:'Physics'});
+  const old = await h.resource({id:await h.api.stableGoogleEventId(account.schoolId, account.studentId, 'absid:999'), summary:'Physics'});
   old.extendedProperties.private.sourceId='absid:999';
   const privateEvent = {id:'private-work', summary:'Work', start:{dateTime:'2026-09-30T08:00:00'}, end:{dateTime:'2026-09-30T09:00:00'}};
   h.remote.push(old,privateEvent);
@@ -188,14 +212,17 @@ test('Copenhagen midnight window boundaries include the first hour on Mondays in
 });
 
 test('Changing a confirmed connection requires choosing and confirming a new candidate explicitly', async () => {
-  const h=fixture(startup,{sendMessage:async()=>({url:personalUrl,studentId:'43',identityEvidence:'personal-navigation-v1'})});
+  const h=fixture(startup,{sessionLectioAccount: {...account, studentId:'43'}, sendMessage:async()=>({url:personalUrl,studentId:'43',identityEvidence:'personal-timetable-v1'})});
   const result=await h.send({type:'START_LECTIO_SETUP'});
   assert.equal(result.ok,true);
   assert.equal(h.data[STATE_KEY].lectioAccount.studentId,'42');
   assert.equal(result.data.lectioCandidate.studentId,'43');
   assert.equal((await h.send({type:'CONFIRM_LECTIO_ACCOUNT',token:result.data.lectioCandidate.token})).ok,true);
   assert.equal(h.data[STATE_KEY].lectioAccount.studentId,'43');
-  assert.equal(h.data[STATE_KEY].googleCalendarId,'calendar');
+  assert.equal(h.data[STATE_KEY].googleCalendarId,undefined);
+  assert.equal(h.data[STATE_KEY].calendarReconnectRequired,true);
+  assert.equal((await h.send({type:'SYNC_NOW'})).ok,false);
+  assert.ok(h.requests.every(request => request.url.startsWith('https://www.lectio.dk/')));
 });
 
 test('A background restart cannot apply an old repair token', async () => {
@@ -208,7 +235,7 @@ test('A background restart cannot apply an old repair token', async () => {
 
 test('Partial repair failure persists an honest error state and a new review recovers without duplicates', async () => {
   const h=await verifiedServer(bundle);
-  const old=await h.resource({id:'old-physics',summary:'Physics'});
+  const old=await h.resource({id:await h.api.stableGoogleEventId(account.schoolId, account.studentId, 'absid:999'),summary:'Physics'});
   old.extendedProperties.private.sourceId='absid:999';
   h.remote.push(old);
   const review=await h.api.previewCalendarRepair();

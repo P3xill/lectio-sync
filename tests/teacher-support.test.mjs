@@ -4,31 +4,37 @@ import vm from 'node:vm';
 import { build } from 'esbuild';
 import { compileFixture, fixture, STATE_KEY, schedule, activity, account } from './helpers/performance-fixture.mjs';
 
-const teacher = { schoolId: '148', teacherId: '42', bindingVersion: 1, connectedAt: account.connectedAt };
+const teacher = { schoolId: '148', teacherId: '42', bindingVersion: 1, personalTimetable: true, connectedAt: account.connectedAt };
 const accountBundle = await build({ entryPoints: ['src/core/account.ts'], bundle: true, write: false, format: 'iife', globalName: 'accountApi' });
 const context = vm.createContext({ URL });
 vm.runInContext(accountBundle.outputFiles[0].text, context);
 const api = context.accountApi;
-const url = query => `https://www.lectio.dk/lectio/148/SkemaNy.aspx?${query}`;
-const doc = (baseURI, links = []) => ({ baseURI, querySelectorAll: () => links.map(([href, textContent]) => ({ href, textContent })) });
+const personalUrl = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx';
+const timetableDoc = ({ owner = 'S42', action = './SkemaNy.aspx', duplicate = false, detached = false } = {}) => {
+  const title = { getAttribute: () => owner };
+  const table = {};
+  const form = {
+    contains: node => (node === title && !detached) || node === table,
+    getAttribute: () => action
+  };
+  return { querySelectorAll: selector => ({
+    'form#aspnetForm': [form],
+    '#s_m_HeaderContent_MainTitle': duplicate ? [title, { getAttribute: () => 'S99' }] : [title],
+    'table.s2skema': [table],
+  })[selector] ?? [] };
+};
 
-test('Detect teacher and student schedules, prefer personal navigation, ignore unrelated IDs', () => {
-  assert.equal(api.accountFromDocument(doc(url('type=laerer&laererid=42'))), undefined);
-  assert.equal(api.accountFromDocument(doc(url(''), [[url('TYPE=LAERER&LAERERID=42'), 'Mit skema']])).teacherId, '42');
-  assert.equal(api.accountFromDocument(doc(url(''), [[url('type=elev&elevid=42'), 'Skema']])).studentId, '42');
-  assert.equal(api.accountFromDocument(doc(url('type=elev&elevid=99'), [[url('type=laerer&laererid=42'), 'Skema']])).teacherId, '42');
-  assert.equal(api.accountFromDocument(doc('https://www.lectio.dk/lectio/148/default.aspx', [[url('laererid=99'), 'Another teacher']])), undefined);
-  for (const query of ['laererid=abc', 'elevid=42&laererid=42', 'type=elev&laererid=42']) {
-    assert.equal(api.accountFromDocument(doc(url(query))), undefined);
+test('Only the unique owner header of the signed-in timetable identifies the student or teacher', () => {
+  assert.equal(api.personalTimetableAccountFromDocument(timetableDoc(), personalUrl)?.studentId, '42');
+  assert.equal(api.personalTimetableAccountFromDocument(timetableDoc({ owner: 'T42' }), personalUrl)?.teacherId, '42');
+  for (const query of ['elevid=99', 'holdid=99', 'type=elev', 'week=402026&week=412026']) {
+    assert.equal(api.personalTimetableAccountFromDocument(timetableDoc(), personalUrl + '?' + query), undefined);
   }
-  assert.equal(api.accountFromDocument(doc(url(''), [['https://www.lectio.dk/lectio/999/SkemaNy.aspx?laererid=42', 'Skema']])), undefined);
-});
-
-test('A biology student keeps her personal identity while viewing a physics classmate or student list', () => {
-  const links = [[url('type=elev&elevid=99'), 'Classmate with physics'], [url('type=elev&elevid=42'), 'Skema']];
-  assert.equal(api.accountFromDocument(doc(url('type=elev&elevid=99'), links)).studentId, '42');
-  assert.equal(api.accountFromDocument(doc('https://www.lectio.dk/lectio/148/elever.aspx', links)).studentId, '42');
-  assert.equal(api.accountFromDocument(doc('https://www.lectio.dk/lectio/148/elever.aspx', links.slice(0, 1))), undefined);
+  assert.equal(api.personalTimetableAccountFromDocument(timetableDoc({ duplicate: true }), personalUrl), undefined);
+  assert.equal(api.personalTimetableAccountFromDocument(timetableDoc({ detached: true }), personalUrl), undefined);
+  assert.equal(api.personalTimetableAccountFromDocument(timetableDoc({ action: './SkemaNy.aspx?elevid=99' }), personalUrl), undefined);
+  assert.equal(api.personalTimetableAccountFromDocument({ querySelectorAll: () => [] }, personalUrl), undefined);
+  assert.equal(api.schoolNameFromDocument({ title: 'Eleven Test - Skema - Lectio - Test Gymnasium' }), 'Test Gymnasium');
 });
 
 for (const target of ['chrome', 'firefox']) {
@@ -53,9 +59,7 @@ for (const target of ['chrome', 'firefox']) {
       if (raw.startsWith('https://www.lectio.dk')) {
         const parsed = new URL(raw);
         if (!raw.includes('/aktivitet/')) {
-          assert.equal(parsed.searchParams.get('type'), 'laerer');
-          assert.equal(parsed.searchParams.get('laererid'), '42');
-          assert.equal(parsed.searchParams.has('elevid'), false);
+          assert.deepEqual([...parsed.searchParams.keys()], ['week']);
         }
         let html = raw.includes('/aktivitet/') ? activity : schedule;
         if (phase !== 'original') html = html.replace('08:00 til 09:00', '10:00 til 11:00');

@@ -12,7 +12,7 @@ This extension operates independently of the separate Lectio Sync macOS app. It 
 
 ## What works
 
-- Requires explicit confirmation of the school and student or teacher ID from personal timetable navigation after a normal Lectio login. Browsing other timetables never changes the connection.
+- Verifies the owner of the signed-in personal timetable before asking you to confirm it. Browsing other timetables never changes the connection.
 - Reads linked normal-lesson activity pages to include their activity title and note while excluding attached-document contents.
 - Checks current and upcoming timetable weeks at a user-selected interval from 5 minutes to 24 hours while the browser can run extension alarms.
 - Inserts, updates, cancels, and safely removes events in one dedicated calendar.
@@ -25,15 +25,15 @@ This extension operates independently of the separate Lectio Sync macOS app. It 
 ## User flow
 
 1. Install the extension and select **Åbn Lectio**.
-2. Sign into the real Lectio site with MitID and open your own **Skema** (students and teachers).
-3. Return to the extension, confirm the detected personal timetable, and connect the calendar.
+2. If prompted, sign in on Lectio and open your own **Skema**. If the popup closes during sign-in, reopen Lectio Sync from the toolbar.
+3. Check the school and account name when available, select **Brug dette skema**, and connect your calendar.
 4. Run the first sync. Later checks are automatic while the browser is able to run the extension.
 
 When the Lectio session expires, the extension pauses and asks the user to sign in again. Existing calendar events are left untouched.
 
 ### Teacher timetables in Firefox
 
-Teacher timetables use `type=laerer&laererid=…`; student timetables use `type=elev&elevid=…`. Open your own timetable after signing in. Discovery prefers the personal **Skema** navigation link and does not infer your identity from arbitrary teacher/student links on a page.
+Open your own **Skema** after signing in. Lectio Sync requests the signed-in timetable without passing a student or teacher ID and reads the owner from the timetable header. Even a link labeled **Skema** never identifies the signed-in user.
 
 Both use the same synchronization: moved lessons update the existing calendar event, and cancelled lessons are marked or removed according to settings. Updates occur on the next successful scheduled check while the desktop browser is running and the Lectio session is valid; they are not instant push updates.
 
@@ -47,11 +47,15 @@ To see the Lectio calendar in Apple Calendar, add the same Google account to App
 
 ## Development
 
-### Updating to 0.3.8 after incorrect modules appeared
+### Verifying your timetable after updating to 0.4.2
 
-Existing connections require one explicit confirmation before any timetable writes. Reload Lectio, open your personal **Skema** through Lectio's navigation, then open Lectio Sync. Choose **Open Lectio and detect my timetable**, check the school and student/teacher ID, and choose **Brug dette skema**. A viewed timetable URL alone is never accepted as personal identity. Visiting another timetable cannot silently switch a confirmed connection. Use **Indstillinger → Forbindelser og seneste tjek → Bekræft eller skift skema** to deliberately choose a different identity.
+Connections verified only through navigation links require a new confirmation before sync or repair. Open your own **Skema**, reopen Lectio Sync and select **Brug dette skema** after checking the account. To change the connection, use **Indstillinger → Forbindelser og seneste tjek → Bekræft eller skift skema**.
 
-Every fetched timetable must confirm both the personal navigation identity and the displayed owner's form action. Missing or conflicting evidence, multiple timetables, conflicting duplicate modules, inconsistent brick dates, or contents for another week stop the check before event writes. Unsupported Lectio layouts pause synchronization rather than guessing ownership. The visible hold, teacher and room take precedence over a conflicting tooltip; conflicting hidden notes/homework and activity enrichment are omitted.
+Every fetched week must come from the school's signed-in timetable URL and confirm the saved student or teacher in the owner header of the same form as the timetable. If any week lacks that evidence, shows another owner, or contains conflicting timetable data, the run stops before writing calendar events. Unsupported Lectio layouts pause synchronization rather than guessing ownership. The visible hold, teacher and room take precedence over a conflicting tooltip; conflicting hidden notes/homework are omitted. An activity details page can only enrich an event when it confirms the same hold.
+
+Google Calendar recovery checks managed event IDs against the confirmed school, role and person. Safari remembers separate destinations for each timetable. Creating a new Safari destination requires one Google account enabled in Apple Calendar.
+
+Missing modules count towards deletion only when Lectio returns their date. Automatic deletion requires two observations and a check of the full configured horizon to detect moves.
 
 Calendar reconciliation reads actual titles, descriptions, locations, times, cancellation colours and availability. A matching old fingerprint alone cannot hide incorrect calendar contents. Google writes carry available ETag preconditions and are guarded against connection changes.
 
@@ -101,12 +105,12 @@ Load `dist/chrome` from `chrome://extensions` using **Developer mode → Load un
 ```sh
 GOOGLE_OAUTH_CLIENT_ID="chrome-id.apps.googleusercontent.com" \
 GOOGLE_BRAVE_OAUTH_CLIENT_ID="web-id.apps.googleusercontent.com" \
-CHROMIUM_OAUTH_MODE="brave" \
+CHROMIUM_OAUTH_MODE="auto" \
 npm run build:chrome
 
 GOOGLE_OAUTH_CLIENT_ID="chrome-id.apps.googleusercontent.com" \
 GOOGLE_BRAVE_OAUTH_CLIENT_ID="web-id.apps.googleusercontent.com" \
-CHROMIUM_OAUTH_MODE="brave" \
+CHROMIUM_OAUTH_MODE="auto" \
 npm run package:chrome
 ```
 

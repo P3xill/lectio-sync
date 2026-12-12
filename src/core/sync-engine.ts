@@ -1,12 +1,14 @@
-import { lectioIdentityKey } from "./account";
-import type { LectioAccount } from "./types";
+import { hasVerifiedLectioBinding, isPersonalTimetableUrl, lectioIdentityKey } from "./account";
+import type { LectioTimetableOwner } from "./types";
 import browser from "webextension-polyfill";
 import { addWeeks, copenhagenDayStart, getFetchWeekOffsets, getIsoWeek, lectioWeekValue } from "./date";
 import { mapConcurrent } from "./concurrency";
 import { withBackgroundActivity } from "./background-activity";
+import { fingerprint } from "./crypto";
+import { calendarWallTime } from "./calendar-content";
 import { toCalendarEvent } from "./calendar-event";
 import { reconcileEvents } from "./reconcile";
-import { GoogleApiError, GoogleCalendarAdapter } from "./google-calendar";
+import { CalendarOwnerMismatch, GoogleApiError, GoogleCalendarAdapter, verifyGoogleOwner } from "./google-calendar";
 import { SafariCalendarAdapter } from "./safari-calendar";
 import {
   createLectioPageFetcher,
@@ -19,6 +21,7 @@ import type {
   CalendarEventInput,
   ExtensionState,
   LectioEvent,
+  ManagedCalendarEvent,
   SafeError,
   SourceSnapshotState,
   SyncSummary
@@ -33,13 +36,14 @@ interface SyncIdentity {
   accountKey: string;
   lectioConnectedAt: string;
   googleCalendarId: string;
+  settings: string;
 }
 
 type StaleSyncError = SafeError & { [STALE_SYNC]: true };
 
 let maintenanceActive = false;
 export function acquireCalendarMaintenance(): () => void {
-  if (maintenanceActive || activeSync) throw new Error("A calendar check is already running. Wait for it to finish and try again.");
+  if (maintenanceActive || activeSync) throw new Error("Kalenderen bliver opdateret. Vent et øjeblik, og prøv igen.");
   maintenanceActive = true;
   return () => { maintenanceActive = false; };
 }
@@ -77,12 +81,13 @@ function makeSafeError(code: SafeError["code"], message: string, technicalDetail
 }
 
 function syncIdentity(state: ExtensionState): SyncIdentity | undefined {
-  if (!state.lectioAccount || !state.googleCalendarId) return undefined;
+  if (!state.lectioAccount || !hasVerifiedLectioBinding(state.lectioAccount) || !state.googleCalendarId || state.calendarReconnectRequired) return undefined;
   return {
     schoolId: state.lectioAccount.schoolId,
     accountKey: lectioIdentityKey(state.lectioAccount),
     lectioConnectedAt: state.lectioAccount.connectedAt,
-    googleCalendarId: state.googleCalendarId
+    googleCalendarId: state.googleCalendarId,
+    settings: JSON.stringify(state.settings)
   };
 }
 
@@ -94,6 +99,7 @@ function hasSyncIdentity(state: ExtensionState, expected: SyncIdentity): boolean
     && current.accountKey === expected.accountKey
     && current.lectioConnectedAt === expected.lectioConnectedAt
     && current.googleCalendarId === expected.googleCalendarId
+    && current.settings === expected.settings
   );
 }
 
@@ -110,10 +116,12 @@ function staleSyncError(calendarMayHaveChanged: boolean): StaleSyncError {
   };
 }
 
+function assertCurrentSyncState(state: ExtensionState, expected: SyncIdentity, calendarMayHaveChanged: boolean): void {
+  if (!hasSyncIdentity(state, expected)) throw staleSyncError(calendarMayHaveChanged);
+}
+
 async function assertSyncIdentity(expected: SyncIdentity, calendarMayHaveChanged: boolean): Promise<void> {
-  if (!hasSyncIdentity(await getStateSummary(), expected)) {
-    throw staleSyncError(calendarMayHaveChanged);
-  }
+  assertCurrentSyncState(await getStateSummary(), expected, calendarMayHaveChanged);
 }
 
 function markCalendarMayHaveChanged(error: SafeError): SafeError {
@@ -166,13 +174,8 @@ export function uniqueLectioEvents(events: LectioEvent[]): LectioEvent[] {
   return [...unique.values()];
 }
 
-export async function fetchScheduleWeek(account: LectioAccount, weekDate: Date, fetchLectioPage: LectioPageFetcher): Promise<LectioEvent[]> {
-  const params = new URLSearchParams({
-    ...(account.teacherId !== undefined
-      ? { type: "laerer", laererid: account.teacherId }
-      : { type: "elev", elevid: account.studentId }),
-    week: lectioWeekValue(weekDate)
-  });
+export async function fetchScheduleWeek(account: LectioTimetableOwner, weekDate: Date, fetchLectioPage: LectioPageFetcher, coveredDates?: Set<string>): Promise<LectioEvent[]> {
+  const params = new URLSearchParams({ week: lectioWeekValue(weekDate) });
   const url = `https://www.lectio.dk/lectio/${encodeURIComponent(account.schoolId)}/SkemaNy.aspx?${params}`;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let response;
@@ -198,23 +201,18 @@ export async function fetchScheduleWeek(account: LectioAccount, weekDate: Date, 
     try {
       // parse5 is substantial; initialize it only when a sync has HTML to parse.
       const { parseLectioSchedule } = await import("./parser");
-      const parsed = parseLectioSchedule(response.html, response.url || url, account);
-      if (response.url) {
-        const returned = new URL(response.url);
-        const expected = new URL(url);
-        if (returned.origin !== expected.origin
-          || returned.pathname.toLowerCase() !== expected.pathname.toLowerCase()
-          || ["type", "elevid", "laererid", "week"].some((key) =>
-            returned.searchParams.get(key) !== expected.searchParams.get(key))) {
-          throw new Error("Lectio returned a different timetable than requested.");
-        }
+      if (!isPersonalTimetableUrl(response.url, account.schoolId)
+        || new URL(response.url).searchParams.get("week") !== params.get("week")) {
+        throw new Error("Lectio returned a different timetable than requested.");
       }
+      const parsed = parseLectioSchedule(response.html, response.url, account);
       const from = getIsoWeek(weekDate).monday.toISOString().slice(0, 10);
       const through = addWeeks(getIsoWeek(weekDate).monday, 1).toISOString().slice(0, 10);
       if (parsed.dates.some(date => !/^\d{4}-\d{2}-\d{2}$/.test(date) || date < from || date >= through)
-        || parsed.events.some(event => event.start.slice(0,10) < from || event.start.slice(0,10) >= through)) {
+        || parsed.events.some(event => event.end <= `${from}T00:00:00` || event.start >= `${through}T00:00:00`)) {
         throw new Error("Lectio returned timetable contents for a different week.");
       }
+      for (const date of parsed.dates) coveredDates?.add(date);
       return parsed.events;
     } catch (error) {
       if (lectioParserErrorCode(error) === "AUTH_REQUIRED") {
@@ -226,6 +224,21 @@ export async function fetchScheduleWeek(account: LectioAccount, weekDate: Date, 
   }
 
   throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned an unexpected page.");
+}
+
+export async function verifyCalendarEvidence(
+  account: LectioTimetableOwner, existing: ManagedCalendarEvent[], desired: CalendarEventInput[], dates: Set<string>
+): Promise<void> {
+  const present = new Set(desired.map(event => event.sourceId));
+  if (__TARGET_BROWSER__ !== "safari") await verifyGoogleOwner(account, existing);
+  for (const event of existing) {
+    if (event.status === "cancelled" || present.has(event.sourceId)) continue;
+    const start = event.content?.start;
+    const day = start?.date ?? calendarWallTime(start)?.slice(0, 10);
+    if (!day || !dates.has(day)) {
+      throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio viste ikke dagen for et manglende modul. Ingen aftaler blev slettet.");
+    }
+  }
 }
 
 function trustedActivityUrl(rawUrl: string | undefined, schoolId: string, sourceId: string): string | undefined {
@@ -283,8 +296,8 @@ async function fetchActivityDetails(event: LectioEvent, schoolId: string, fetchL
     }
     // Activity pages may describe a former hold. The personal timetable remains
     // authoritative; do not replace its title/notes with another hold's details.
-    if (details.className && event.className
-      && details.className.replace(/\s+/g, " ").trim() !== event.className.replace(/\s+/g, " ").trim()) return event;
+    if (!details.className || !event.className
+      || details.className.replace(/\s+/g, " ").trim() !== event.className.replace(/\s+/g, " ").trim()) return event;
     return {
       ...event,
       title: details.title ?? event.title,
@@ -379,15 +392,26 @@ export async function connectCalendar(interactive = true, existingCalendarId?: s
   const state = await getState();
   assertCalendarConnectionGeneration(generation);
   if (existingCalendarId && __TARGET_BROWSER__ === "safari") throw new Error("Use Apple Calendar setup in Safari.");
+  if (state.calendarReconnectRequired && (!interactive || !state.lectioAccount)) {
+    throw new Error("Confirm your new timetable before reconnecting its calendar.");
+  }
+  if (!state.lectioAccount || !hasVerifiedLectioBinding(state.lectioAccount)) {
+    throw new Error("Bekræft dit personlige skema, før du forbinder kalenderen.");
+  }
+  const owner = await fingerprint([state.lectioAccount.schoolId, lectioIdentityKey(state.lectioAccount)]);
+  const adapter = __TARGET_BROWSER__ === "safari" ? new SafariCalendarAdapter() : new GoogleCalendarAdapter(state.lectioAccount);
+  assertCalendarConnectionGeneration(generation);
   const connected = existingCalendarId
-    ? await new GoogleCalendarAdapter().useExistingCalendar(existingCalendarId, interactive)
-    : await calendarAdapter().ensureConnected(interactive, state.googleCalendarId, state.settings.calendarColor);
+    ? await new GoogleCalendarAdapter(state.lectioAccount).useExistingCalendar(existingCalendarId, interactive)
+    : await adapter.ensureConnected(interactive, state.calendarReconnectRequired ? undefined : state.googleCalendarId,
+      state.settings.calendarColor, owner);
   assertCalendarConnectionGeneration(generation);
   const nextStatus = state.lectioAccount ? "ready" as const : state.status;
   return patchState({
     googleCalendarId: connected.calendarId,
     googleCalendarName: connected.calendarName,
-    ...(connected.calendarId !== state.googleCalendarId ? { fullSyncThrough: undefined } : {}),
+    calendarReconnectRequired: undefined,
+    ...(connected.calendarId !== state.googleCalendarId ? { fullSyncThrough: undefined, sourceSnapshots: {}, lastSuccessAt: undefined, rotationCursor: 0 } : {}),
     status: nextStatus,
     lastError: undefined
   }, () => assertCalendarConnectionGeneration(generation));
@@ -398,39 +422,23 @@ export async function updateCalendarColor(calendarId: string, calendarColor: str
 }
 
 async function performSync(fullHorizon = false): Promise<SyncSummary> {
-  let state = await getState();
+  const state = await getState();
   if (!state.lectioAccount) throw makeSafeError("LECTIO_AUTH_REQUIRED", "Connect Lectio first.");
-  if (!state.googleCalendarId) throw makeSafeError("GOOGLE_AUTH_REQUIRED", "Connect Google Calendar first.");
-  if (state.lectioAccount.bindingVersion !== 1) {
+  if (!state.googleCalendarId || state.calendarReconnectRequired) throw makeSafeError("GOOGLE_AUTH_REQUIRED", "Connect Google Calendar first.");
+  if (!hasVerifiedLectioBinding(state.lectioAccount)) {
     const error = makeSafeError("LECTIO_IDENTITY_REQUIRED", "Confirm your personal Lectio timetable before synchronization. Open Lectio Sync and choose Verify timetable.");
     await patchState({ status: "safe_error", lastError: error });
     throw error;
   }
   const lectioAccount = state.lectioAccount;
-  let activeCalendarId = state.googleCalendarId;
-  let identity = syncIdentity(state)!;
+  const activeCalendarId = state.googleCalendarId;
+  const identity = syncIdentity(state)!;
   let calendarMutationStarted = false;
+  let calendarMissing = false;
 
   try {
-    await patchState({ status: "syncing", lastAttemptAt: new Date().toISOString(), lastError: undefined });
-    const adapter = calendarAdapter();
-    const connected = await adapter.ensureConnected(false, activeCalendarId, state.settings.calendarColor);
-    if (connected.calendarId !== activeCalendarId) {
-      await assertSyncIdentity(identity, false);
-      await patchState({
-        googleCalendarId: connected.calendarId,
-        googleCalendarName: connected.calendarName,
-        fullSyncThrough: undefined
-      });
-      state = {
-        ...state,
-        googleCalendarId: connected.calendarId,
-        googleCalendarName: connected.calendarName,
-        fullSyncThrough: undefined
-      };
-      activeCalendarId = connected.calendarId;
-      identity = syncIdentity(state)!;
-    }
+    await patchState({ status: "syncing", lastAttemptAt: new Date().toISOString(), lastError: undefined },
+      current => assertCurrentSyncState(current, identity, false));
     const baseMonday = getIsoWeek(new Date()).monday;
     const requiredFullSyncThrough = addWeeks(baseMonday, state.settings.horizonWeeks + 1).toISOString();
     const initialSync = !state.lastSuccessAt;
@@ -443,10 +451,11 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       state.rotationCursor
     );
     const fetchLectioPage = createLectioPageFetcher();
+    const coveredDates = new Set<string>();
     const weeks = await mapConcurrent(offsets, 4, (offset) => fetchScheduleWeek(
       lectioAccount,
       addWeeks(baseMonday, offset),
-      fetchLectioPage
+      fetchLectioPage, coveredDates
     ));
     const desiredSource = weeks.flat();
 
@@ -467,6 +476,8 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       ? calendarSource.filter((event) => event.lectioStatus !== "cancelled")
       : calendarSource;
 
+    await assertSyncIdentity(identity, false);
+    const adapter = calendarAdapter();
     const listExisting = async (calendarId: string) => {
       const groups = await mapConcurrent(groupConsecutive(offsets), 2, (group) =>
         adapter.listManaged(calendarId, weekWindow(baseMonday, group))
@@ -480,37 +491,41 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     } catch (error) {
       if (__TARGET_BROWSER__ === "safari" || !isMissingGoogleCalendar(error)) throw error;
 
-      const replacement = await adapter.ensureConnected(false, undefined, state.settings.calendarColor);
-      await assertSyncIdentity(identity, false);
-      await patchState({
-        googleCalendarId: replacement.calendarId,
-        googleCalendarName: replacement.calendarName,
-        fullSyncThrough: undefined
-      });
-      state = {
-        ...state,
-        googleCalendarId: replacement.calendarId,
-        googleCalendarName: replacement.calendarName,
-        fullSyncThrough: undefined
-      };
-      activeCalendarId = replacement.calendarId;
-      identity = syncIdentity(state)!;
-      if (!completeHorizon) return performSync(true);
-      existing = await listExisting(activeCalendarId);
+      // A 404 can also mean that OAuth is now using a different Google
+      // account. Never redirect background writes to an inferred calendar.
+      calendarMissing = true;
+      throw makeSafeError("GOOGLE_AUTH_REQUIRED", "The connected calendar is unavailable. Reconnect your calendar before synchronization.");
     }
     const uniqueExisting = [...new Map(existing.map((event) => [event.id, event])).values()];
+    try {
+      await verifyCalendarEvidence(lectioAccount, uniqueExisting, desired, coveredDates);
+    } catch (error) {
+      if (error instanceof CalendarOwnerMismatch) {
+        calendarMissing = true;
+        await new GoogleCalendarAdapter().forgetDestination(activeCalendarId).catch(() => undefined);
+      }
+      throw error;
+    }
     const nowIso = new Date().toISOString();
     const reconciliation = reconcileEvents(desired, uniqueExisting, state.sourceSnapshots, nowIso);
+    // A module may have moved to a week outside the rotating sample.
+    // Rebuild the plan from a complete read before issuing any writes.
+    if (!completeHorizon && reconciliation.operations.some(operation => operation.kind === "delete")) {
+      await assertSyncIdentity(identity, false);
+      return performSync(true);
+    }
     if (reconciliation.operations.length > MAX_EVENTS_PER_SYNC) {
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Too many calendar changes were required in one synchronization.");
     }
     await assertSyncIdentity(identity, false);
     let summary: SyncSummary;
-    calendarMutationStarted = true;
     try {
-      summary = await adapter.apply(activeCalendarId, reconciliation.operations, () => assertSyncIdentity(identity, true));
+      summary = await adapter.apply(activeCalendarId, reconciliation.operations, async () => {
+        await assertSyncIdentity(identity, calendarMutationStarted);
+        calendarMutationStarted = true;
+      });
     } catch (error) {
-      if (__TARGET_BROWSER__ === "safari") throw error;
+      if (__TARGET_BROWSER__ === "safari" || !calendarMutationStarted) throw error;
       const interrupted = errorFromUnknown(error);
       throw {
         ...interrupted,
@@ -518,7 +533,7 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
         calendarMayHaveChanged: true
       } satisfies SafeError;
     }
-    await assertSyncIdentity(identity, true);
+    await assertSyncIdentity(identity, calendarMutationStarted);
 
     const covered = new Set([
       ...calendarSource.map((event) => event.sourceId),
@@ -538,7 +553,7 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     }
 
     const nextSyncAt = await resetSyncAlarm(state.settings.intervalMinutes);
-    await assertSyncIdentity(identity, true);
+    await assertSyncIdentity(identity, calendarMutationStarted);
     await patchState({
       status: "healthy",
       lastSuccessAt: nowIso,
@@ -548,7 +563,7 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       nextSyncAt,
       rotationCursor: initialSync ? 0 : state.rotationCursor + 1,
       sourceSnapshots: nextSnapshots
-    });
+    }, current => assertCurrentSyncState(current, identity, calendarMutationStarted));
     await notifyCancellations(newlyCancelled);
     return summary;
   } catch (error) {
@@ -562,8 +577,14 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       : safeError.code === "GOOGLE_AUTH_REQUIRED"
         ? "google_disconnected" as const
         : "safe_error" as const;
-    await patchState({ status, lastError: safeError, nextSyncAt: undefined }).catch(() => undefined);
-    await notifyError(safeError).catch(() => undefined);
+    const recorded = await patchState({
+      status, lastError: safeError, nextSyncAt: undefined,
+      ...(calendarMissing ? {
+        googleCalendarId: undefined, googleCalendarName: undefined, calendarReconnectRequired: true as const, fullSyncThrough: undefined
+      } : {})
+    },
+      current => assertCurrentSyncState(current, identity, calendarMutationStarted)).catch(() => undefined);
+    if (recorded) await notifyError(safeError).catch(() => undefined);
     throw safeError;
   }
 }

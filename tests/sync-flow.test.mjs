@@ -8,7 +8,7 @@ import { build } from 'esbuild';
 const STATE = 'lectioSyncStateV1';
 const CREDENTIAL = 'lectioSyncNativeBridgeCredentialV1';
 const alarm = 'lectio-sync-periodic';
-const account = { schoolId: '148', studentId: '42', bindingVersion: 1, connectedAt: '2026-09-01T00:00:00.000Z' };
+const account = { schoolId: '148', studentId: '42', bindingVersion: 1, personalTimetable: true, connectedAt: '2026-09-01T00:00:00.000Z' };
 const schedule = `<table class="s2skema"><tr><td data-date="2026-09-30"><a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=123" data-tooltip="Mathematics&#10;30/9-2026 08:00 til 09:00&#10;Hold: 3x">Mathematics</a></td></tr></table>`;
 const bundle = await build({
   stdin: { contents: `import './src/background'; import { runSync, scheduleNextSync } from './src/core/sync-engine'; globalThis.testEngine = { runSync, scheduleNextSync };`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, write: false, format: 'iife', platform: 'browser',
@@ -63,7 +63,7 @@ async function harness(mode = 'none', options = {}) {
       throw new Error('Unexpected local app connection');
     }
     if (url.startsWith('https://www.lectio.dk')) {
-      const response = new Response(options.expired ? 'Log ind med MitID' : schedulePage(schedule, account, url));
+      const response = new Response(options.expired ? 'Log ind med MitID' : schedulePage(schedule, options.sessionLectioAccount ?? account, url));
       Object.defineProperty(response, 'url', { value: url });
       return response;
     }
@@ -94,10 +94,12 @@ for (const succeeds of [true, false]) {
   test(`Reopened popup observes one shared connection and its ${succeeds ? 'success' : 'failure'}`, async () => {
     let finish, fail, tokenCalls = 0;
     const login = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
-    const h = await harness('none', { getAuthToken: () => { tokenCalls++; return login; } });
+    let signalLogin;
+    const started = new Promise(resolve => { signalLogin = resolve; });
+    const h = await harness('none', { getAuthToken: () => { tokenCalls++; signalLogin(); return login; } });
     try {
       const firstPopup = h.send({ type: 'CONNECT_GOOGLE' });
-      await new Promise(resolve => setImmediate(resolve));
+      await started;
       assert.equal((await h.send({ type: 'GET_POPUP_STATE' })).data.calendarConnectionPending, true);
       const reopenedPopup = h.send({ type: 'CONNECT_GOOGLE' });
       const differentCalendar = await h.send({ type: 'CONNECT_GOOGLE', calendarId: 'other@group.calendar.google.com' });
@@ -278,13 +280,13 @@ test('Popup state omits reconciliation snapshots without removing stored history
 });
 
 test('Teacher discovery connects, switches identity safely, and rejects ambiguous IDs', async () => {
-  const h = await harness();
+  const h = await harness('none', { sessionLectioAccount: { schoolId: '148', teacherId: '42' } });
   try {
-    const url = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx?type=laerer&laererid=42';
+    const url = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx';
     h.data[STATE].sourceSnapshots = { old: { fingerprint: 'old', missingStreak: 1, lastSeenAt: account.connectedAt } };
     h.data[STATE].lastSuccessAt = account.connectedAt;
     delete h.data[STATE].lectioAccount.bindingVersion;
-    const result = await h.send({ type: 'LECTIO_PAGE_SEEN', url, teacherId: '42', identityEvidence: 'personal-navigation-v1' }, { url });
+    const result = await h.send({ type: 'LECTIO_PAGE_SEEN', url, teacherId: '42', identityEvidence: 'personal-timetable-v1' }, { url });
     assert.equal(result.ok, true);
     assert.equal(h.data[STATE].lectioAccount.studentId, '42');
     const candidate = (await h.send({ type: 'GET_POPUP_STATE' })).data.lectioCandidate;
