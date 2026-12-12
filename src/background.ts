@@ -4,7 +4,7 @@ import type { LectioIdentity } from "./core/types";
 import browser from "webextension-polyfill";
 import { sanitizeCalendarColor, sanitizeIntervalMinutes } from "./core/settings";
 import { clearState, getState, getStateSummary, patchState } from "./core/storage";
-import { ALARM_NAME, assertCalendarConnectionGeneration, cancelCalendarConnection, connectCalendar, fetchScheduleWeek, getCalendarConnectionGeneration, runSync, scheduleNextSync, updateCalendarColor } from "./core/sync-engine";
+import { acquireCalendarMaintenance, ALARM_NAME, assertCalendarConnectionGeneration, cancelCalendarConnection, connectCalendar, fetchScheduleWeek, getCalendarConnectionGeneration, runSync, scheduleNextSync, updateCalendarColor } from "./core/sync-engine";
 import { GoogleCalendarAdapter } from "./core/google-calendar";
 import { SafariCalendarAdapter } from "./core/safari-calendar";
 import { toRuntimeSafeError } from "./core/runtime-error";
@@ -274,17 +274,22 @@ async function handleMessage(message: RuntimeMessage, sender: RuntimeSender = {}
         return { ok: true, data: await runSync(true) };
       }
       case "UPDATE_SETTINGS": {
-        const current = await getState();
-        const allowed = sanitizeSettings(message.settings, current.settings);
-        if (
-          current.googleCalendarId
-          && allowed.calendarColor !== current.settings.calendarColor
-        ) {
-          await updateCalendarColor(current.googleCalendarId, allowed.calendarColor);
+        const release = acquireCalendarMaintenance();
+        try {
+          const current = await getState();
+          const allowed = sanitizeSettings(message.settings, current.settings);
+          if (
+            current.googleCalendarId
+            && allowed.calendarColor !== current.settings.calendarColor
+          ) {
+            await updateCalendarColor(current.googleCalendarId, allowed.calendarColor);
+          }
+          const next = await patchState({ settings: allowed, fullSyncThrough: undefined });
+          await scheduleNextSync(next);
+          return { ok: true, data: next };
+        } finally {
+          release();
         }
-        const next = await patchState({ settings: allowed });
-        await scheduleNextSync(next);
-        return { ok: true, data: next };
       }
       case "DISCONNECT": {
         if (message.target === "google" || message.target === "all") {
@@ -331,7 +336,7 @@ async function connectLectioAccount(
   const accountChanged = currentAccount?.schoolId !== schoolId
     || !currentAccount || lectioIdentityKey(currentAccount) !== lectioIdentityKey(identity);
   const bindingChanged = accountChanged || !hasVerifiedLectioBinding(currentAccount);
-  const replacingOwner = Boolean(currentAccount && accountChanged);
+  const replacingOwner = accountChanged && Boolean(currentAccount || state.googleCalendarId);
   // A page variant without a name must not erase a previously confirmed name.
   const nextDisplayName = sanitizeLectioDisplayName(displayName) ?? (accountChanged ? undefined : currentAccount?.displayName);
   if (replacingOwner) cancelCalendarConnection();

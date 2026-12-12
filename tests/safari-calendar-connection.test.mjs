@@ -22,7 +22,7 @@ ${declarations}
     var permissionReplies: [(Result<Void, Error>) -> Void] = []
     var created = 0
     func requestCalendarAccess(interactive: Bool, completion: @escaping (Result<Void, Error>) -> Void) { permissionReplies.append(completion) }
-    func ensureCalendar(currentIdentifier: String?, interactive: Bool, colorHex: String?) throws -> Calendar { created += 1; return Calendar() }
+    func ensureCalendar(currentIdentifier: String?, interactive: Bool, colorHex: String?, owner: String?) throws -> Calendar { created += 1; return Calendar() }
     func complete(_ context: Context, data: Any) { context.data = data }
     func complete(_ context: Context, error: String) { context.error = error }
     func receive(_ type: String, context: Context, message: [String: Any] = [:]) {
@@ -139,6 +139,15 @@ let initial = harness()
 let created = try initial.ensureCalendar(currentIdentifier: nil, interactive: true, colorHex: nil)
 let repeatCalendar = try initial.ensureCalendar(currentIdentifier: nil, interactive: false, colorHex: nil)
 precondition(created === repeatCalendar && initial.eventStore.created == 1)
+let shared = harness()
+_ = calendar(shared)
+rejects { _ = try shared.ensureCalendar(currentIdentifier: nil, interactive: true, colorHex: nil, owner: "a") }
+shared.eventStore.sources = [EKSource("google")]
+rejects { _ = try shared.ensureCalendar(currentIdentifier: nil, interactive: false, colorHex: nil, owner: "a") }
+let a = try shared.ensureCalendar(currentIdentifier: nil, interactive: true, colorHex: nil, owner: "a")
+let b = try shared.ensureCalendar(currentIdentifier: a.calendarIdentifier, interactive: true, colorHex: nil, owner: "b")
+let again = try shared.ensureCalendar(currentIdentifier: nil, interactive: false, colorHex: nil, owner: "a")
+precondition(a !== b && again === a && shared.eventStore.created == 2)
 print("Six Safari calendar recovery scenarios passed")
 `;
   const directory = await mkdtemp(join(tmpdir(), 'lectio-calendar-tests-'));

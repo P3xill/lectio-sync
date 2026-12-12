@@ -82,7 +82,7 @@ test('A paused Chrome installation recovers and repeated syncs stay healthy with
       }
       return Response.json({ items: [
         ...events,
-        { id: 'old-event', status: race ? 'confirmed' : 'cancelled', extendedProperties: { private: { sourceId: 'old', lectioSync: 'true', fingerprint: 'old' } } }
+        { id: await h.api.stableGoogleEventId('148', '42', 'old'), start: { dateTime: '2026-09-30T09:00:00+02:00' }, status: race ? 'confirmed' : 'cancelled', extendedProperties: { private: { sourceId: 'old', lectioSync: 'true', fingerprint: 'old' } } }
       ] });
     }
   });

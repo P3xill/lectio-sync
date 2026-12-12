@@ -14,7 +14,9 @@ if (!new Set(["chrome", "firefox", "safari"]).has(target)) {
   throw new Error("Usage: node scripts/build-extension.mjs <chrome|firefox|safari>");
 }
 
-const chromiumOauthMode = process.env.CHROMIUM_OAUTH_MODE ?? "auto";
+// Chrome and Brave share one distributable. A local Brave override must
+// never send Chrome users through the Web OAuth callback.
+const chromiumOauthMode = target === "chrome" ? "auto" : process.env.CHROMIUM_OAUTH_MODE ?? "auto";
 if (!new Set(["auto", "brave", "chrome"]).has(chromiumOauthMode)) {
   throw new Error("CHROMIUM_OAUTH_MODE must be auto, brave, or chrome.");
 }

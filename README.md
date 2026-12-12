@@ -47,11 +47,15 @@ To see the Lectio calendar in Apple Calendar, add the same Google account to App
 
 ## Development
 
-### Verifying your timetable after updating to 0.4.1
+### Verifying your timetable after updating to 0.4.2
 
 Connections verified only through navigation links require a new confirmation before sync or repair. Open your own **Skema**, reopen Lectio Sync and select **Brug dette skema** after checking the account. To change the connection, use **Indstillinger → Forbindelser og seneste tjek → Bekræft eller skift skema**.
 
 Every fetched week must come from the school's signed-in timetable URL and confirm the saved student or teacher in the owner header of the same form as the timetable. If any week lacks that evidence, shows another owner, or contains conflicting timetable data, the run stops before writing calendar events. Unsupported Lectio layouts pause synchronization rather than guessing ownership. The visible hold, teacher and room take precedence over a conflicting tooltip; conflicting hidden notes/homework are omitted. An activity details page can only enrich an event when it confirms the same hold.
+
+Google Calendar recovery checks managed event IDs against the confirmed school, role and person. Safari remembers separate destinations for each timetable. Creating a new Safari destination requires one Google account enabled in Apple Calendar.
+
+Missing modules count towards deletion only when Lectio returns their date. Automatic deletion requires two observations and a check of the full configured horizon to detect moves.
 
 Calendar reconciliation reads actual titles, descriptions, locations, times, cancellation colours and availability. A matching old fingerprint alone cannot hide incorrect calendar contents. Google writes carry available ETag preconditions and are guarded against connection changes.
 
@@ -101,12 +105,12 @@ Load `dist/chrome` from `chrome://extensions` using **Developer mode → Load un
 ```sh
 GOOGLE_OAUTH_CLIENT_ID="chrome-id.apps.googleusercontent.com" \
 GOOGLE_BRAVE_OAUTH_CLIENT_ID="web-id.apps.googleusercontent.com" \
-CHROMIUM_OAUTH_MODE="brave" \
+CHROMIUM_OAUTH_MODE="auto" \
 npm run build:chrome
 
 GOOGLE_OAUTH_CLIENT_ID="chrome-id.apps.googleusercontent.com" \
 GOOGLE_BRAVE_OAUTH_CLIENT_ID="web-id.apps.googleusercontent.com" \
-CHROMIUM_OAUTH_MODE="brave" \
+CHROMIUM_OAUTH_MODE="auto" \
 npm run package:chrome
 ```
 

@@ -134,7 +134,7 @@ test('All-day corruption is corrected and offset/millisecond-equivalent times do
 
 test('Repair previews old physics, missing biology and private appointments without writing, applies once, then is idempotent', async () => {
   const h = await verifiedServer(bundle);
-  const old = await h.resource({id:'old-physics', summary:'Physics'});
+  const old = await h.resource({id:await h.api.stableGoogleEventId(account.schoolId, account.studentId, 'absid:999'), summary:'Physics'});
   old.extendedProperties.private.sourceId='absid:999';
   const privateEvent = {id:'private-work', summary:'Work', start:{dateTime:'2026-09-30T08:00:00'}, end:{dateTime:'2026-09-30T09:00:00'}};
   h.remote.push(old,privateEvent);
@@ -235,7 +235,7 @@ test('A background restart cannot apply an old repair token', async () => {
 
 test('Partial repair failure persists an honest error state and a new review recovers without duplicates', async () => {
   const h=await verifiedServer(bundle);
-  const old=await h.resource({id:'old-physics',summary:'Physics'});
+  const old=await h.resource({id:await h.api.stableGoogleEventId(account.schoolId, account.studentId, 'absid:999'),summary:'Physics'});
   old.extendedProperties.private.sourceId='absid:999';
   h.remote.push(old);
   const review=await h.api.previewCalendarRepair();

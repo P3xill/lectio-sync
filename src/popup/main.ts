@@ -323,7 +323,7 @@ function connectionView(ready: boolean): HTMLElement {
       node("h1", { text: ready ? "Alt er forbundet." : "Forbind din kalender" }),
       connections(),
       !ready && state.calendarReconnectRequired ? node("p", { className: "lead", text: __TARGET_BROWSER__ === "safari"
-        ? "Kontrollér, at den eksisterende Lectio-kalender i Apple Kalender er din, før du forbinder den igen."
+        ? "Forbind din egen Google-konto i Apple Kalender. Hvert skema får sin egen kalender."
         : "Den tidligere kalender er frakoblet. Forbind en ny kalender, eller vælg selv den eksisterende." }) : undefined,
       node("div", { className: "bottom-action" }, action),
       ready ? settingsButton() : appleCalendarNote(),
@@ -341,6 +341,7 @@ function healthyView(): HTMLElement {
   return node("div", { className: "popup-shell" }, header(), node("main", { className: "content success-content" },
     node("div", { className: "success-mark", text: "✓", attrs: { "aria-hidden": "true" } }),
     node("h1", { text: syncing ? "Synkroniserer…" : "Du er klar." }),
+    node("p", { text: personalTimetableLabel(state.lectioAccount) }),
     node("div", { className: "bottom-action" }, syncAction),
     settingsButton(),
     transient()
@@ -379,6 +380,7 @@ function recoveryView(expired: boolean): HTMLElement {
     node("h1", { text: expired ? "Log ind på Lectio igen" : googleDisconnected ? "Forbind kalenderen igen" : "Synkronisering er sat på pause" }),
     !expired ? node("p", { className: "safety-note", text: state.lastError?.message ?? "Dine kalenderaftaler er bevaret." }) : undefined,
     node("div", { className: expired ? "recovery-actions" : "bottom-action" }, primary, secondary),
+    state.lectioAccount ? actionButton("Bekræft eller skift skema", "quiet", () => { setView("identity"); }) : undefined,
     !expired ? existingCalendarRecovery() : undefined,
     transient()
   ));

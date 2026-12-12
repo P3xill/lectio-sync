@@ -145,3 +145,15 @@ test('Firefox: interactive and silent renewal share one refresh request', async 
   refreshing.resolve(Response.json({ access_token: 'fresh' }));
   assert.deepEqual(await Promise.all([silent, login]), ['fresh', 'fresh']);
 });
+
+test('Automatic mode uses Chrome Identity even when the Brave web client is configured', async () => {
+  const auto = await compileFixture('src', 'chrome', {
+    oauthMode: 'auto', braveClientId: '123456-test.apps.googleusercontent.com'
+  });
+  const h = fixture(auto, { chromeIdentity: {
+    launchWebAuthFlow: () => assert.fail('Unexpected Brave web login in Chrome')
+  } });
+  await h.api.connectCalendar(true);
+  assert.equal(h.counts.tokens, 1);
+  assert.equal(h.requests.length, 1);
+});

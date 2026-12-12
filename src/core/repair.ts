@@ -11,7 +11,7 @@ import { GoogleCalendarAdapter } from "./google-calendar";
 import { SafariCalendarAdapter } from "./safari-calendar";
 import { reconcileEvents } from "./reconcile";
 import { getState, patchState } from "./storage";
-import { acquireCalendarMaintenance, enrichActivityDetails, fetchScheduleWeek, uniqueLectioEvents } from "./sync-engine";
+import { acquireCalendarMaintenance, enrichActivityDetails, fetchScheduleWeek, uniqueLectioEvents, verifyCalendarEvidence } from "./sync-engine";
 import type { ExtensionState, ReconciliationOperation, RepairPreview, SyncSummary } from "./types";
 
 const MAX_REPAIR_EVENTS = 2_000;
@@ -35,7 +35,8 @@ async function readRepair() {
   const offsets = Array.from({ length: LOOKBACK_WEEKS + state.settings.horizonWeeks + 1 }, (_, index) => index - LOOKBACK_WEEKS);
   const window = { timeMin: copenhagenDayStart(addWeeks(base, -LOOKBACK_WEEKS)), timeMax: copenhagenDayStart(addWeeks(base, state.settings.horizonWeeks + 1)) };
   const fetchPage = createLectioPageFetcher();
-  const weeks = await mapConcurrent(offsets, 4, offset => fetchScheduleWeek(account, addWeeks(base, offset), fetchPage));
+  const coveredDates = new Set<string>();
+  const weeks = await mapConcurrent(offsets, 4, offset => fetchScheduleWeek(account, addWeeks(base, offset), fetchPage, coveredDates));
   const sources = uniqueLectioEvents(weeks.flat());
   if (sources.length > MAX_REPAIR_EVENTS) throw new Error("Too many modules to repair safely in one review.");
   const enriched = state.settings.includeTitle || state.settings.includeDescription
@@ -44,6 +45,7 @@ async function readRepair() {
   const desired = state.settings.cancellationMode === "remove" ? calendar.filter(event => event.lectioStatus !== "cancelled") : calendar;
   const existing = await adapter().listManaged(state.googleCalendarId!, window);
   if (existing.length > MAX_REPAIR_EVENTS) throw new Error("Too many calendar events to repair safely in one review.");
+  await verifyCalendarEvidence(account, existing, desired, coveredDates);
   // Explicit repair reviews can remove confirmed obsolete managed events now;
   // scheduled synchronization retains its two-observation safeguard.
   const confirmedMissing = Object.fromEntries(existing.map(event => [event.sourceId, { fingerprint: event.fingerprint ?? "unknown", missingStreak: 1, lastSeenAt: new Date().toISOString() }]));

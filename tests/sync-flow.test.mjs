@@ -94,10 +94,12 @@ for (const succeeds of [true, false]) {
   test(`Reopened popup observes one shared connection and its ${succeeds ? 'success' : 'failure'}`, async () => {
     let finish, fail, tokenCalls = 0;
     const login = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
-    const h = await harness('none', { getAuthToken: () => { tokenCalls++; return login; } });
+    let signalLogin;
+    const started = new Promise(resolve => { signalLogin = resolve; });
+    const h = await harness('none', { getAuthToken: () => { tokenCalls++; signalLogin(); return login; } });
     try {
       const firstPopup = h.send({ type: 'CONNECT_GOOGLE' });
-      await new Promise(resolve => setImmediate(resolve));
+      await started;
       assert.equal((await h.send({ type: 'GET_POPUP_STATE' })).data.calendarConnectionPending, true);
       const reopenedPopup = h.send({ type: 'CONNECT_GOOGLE' });
       const differentCalendar = await h.send({ type: 'CONNECT_GOOGLE', calendarId: 'other@group.calendar.google.com' });
