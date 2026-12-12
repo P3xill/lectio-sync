@@ -1,6 +1,6 @@
 import browser from "webextension-polyfill";
 import { withBackgroundActivity } from "./background-activity";
-import { lectioIdentityKey } from "./account";
+import { hasVerifiedLectioBinding, lectioIdentityKey, personalTimetableLabel } from "./account";
 import { toCalendarEvent } from "./calendar-event";
 import { calendarWallTime } from "./calendar-content";
 import { addWeeks, copenhagenDayStart, getIsoWeek } from "./date";
@@ -20,7 +20,7 @@ const PLAN_LIFETIME_MS = 10 * 60_000;
 let pendingPlan: { preview: RepairPreview; digest: string; expiresAt: number } | undefined;
 
 function binding(state: ExtensionState): string {
-  if (!state.lectioAccount || state.lectioAccount.bindingVersion !== 1 || !state.googleCalendarId) {
+  if (!state.lectioAccount || !hasVerifiedLectioBinding(state.lectioAccount) || !state.googleCalendarId || state.calendarReconnectRequired) {
     throw new Error("Confirm your personal timetable and connect your calendar before checking repairs.");
   }
   return JSON.stringify([state.lectioAccount.schoolId, lectioIdentityKey(state.lectioAccount), state.lectioAccount.connectedAt, state.googleCalendarId]);
@@ -75,7 +75,7 @@ async function performRepairPreview(): Promise<RepairPreview> {
     if (binding(await getState()) !== read.key) throw new Error("The timetable or calendar changed. Check repairs again.");
     const preview: RepairPreview = {
       token: crypto.randomUUID(), from: read.window.timeMin, through: read.window.timeMax,
-      accountLabel: `School ${read.state.lectioAccount!.schoolId} · ${read.state.lectioAccount!.teacherId ? "Teacher" : "Student"} ${read.state.lectioAccount!.teacherId ?? read.state.lectioAccount!.studentId}`,
+      accountLabel: personalTimetableLabel(read.state.lectioAccount),
       changes: read.changes, unchanged: read.reconciliation.operations.filter(operation => operation.kind === "noop").length
     };
     pendingPlan = { preview, digest: read.digest, expiresAt: Date.now() + PLAN_LIFETIME_MS };
@@ -100,10 +100,10 @@ async function performRepairApply(token: string): Promise<SyncSummary> {
     }
     const operations: ReconciliationOperation[] = read.reconciliation.operations;
     writeBinding = read.key;
-    writesStarted = operations.some(operation => operation.kind !== "noop");
     const summary = await adapter().apply(read.state.googleCalendarId!, operations, async () => {
       const latest = await getState();
       if (binding(latest) !== read.key || JSON.stringify(latest.settings) !== JSON.stringify(read.state.settings)) throw new Error("The timetable or settings changed during repair.");
+      writesStarted = true;
     });
     if (binding(await getState()) !== read.key) throw new Error("The connected timetable changed during repair. Check the calendar again.");
     // Keep snapshots outside the reviewed window. Repaired entries can safely
@@ -111,13 +111,17 @@ async function performRepairApply(token: string): Promise<SyncSummary> {
     const snapshots = { ...current.sourceSnapshots };
     for (const sourceId of read.covered) delete snapshots[sourceId];
     Object.assign(snapshots, read.reconciliation.nextSnapshots);
-    await patchState({ sourceSnapshots: snapshots, status: "healthy", lastError: undefined, lastSuccessAt: new Date().toISOString(), fullSyncThrough: undefined });
+    await patchState({ sourceSnapshots: snapshots, status: "healthy", lastError: undefined, lastSuccessAt: new Date().toISOString(), fullSyncThrough: undefined }, current => {
+      if (binding(current) !== read.key || JSON.stringify(current.settings) !== JSON.stringify(read.state.settings)) throw new Error("The timetable or settings changed during repair.");
+    });
     return summary;
   } catch (error) {
     if (writesStarted) {
       const safeError = { code: "UNKNOWN" as const, occurredAt: new Date().toISOString(), message: "Calendar repair was interrupted. Some changes may have been applied. Check repairs again to review what remains.", calendarMayHaveChanged: true };
       try {
-        if (binding(await getState()) === writeBinding) await patchState({ status: "safe_error", lastError: safeError });
+        await patchState({ status: "safe_error", lastError: safeError }, current => {
+          if (binding(current) !== writeBinding) throw new Error("The timetable or calendar changed.");
+        });
       } catch { /* Never restore a disconnected or changed connection. */ }
       throw safeError;
     }

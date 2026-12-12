@@ -4,7 +4,7 @@ Lectio Sync has no analytics, advertising, telemetry, crash-reporting service, o
 
 ## Stored locally
 
-- Lectio school ID, student or teacher ID, optional school name, connection time, and whether the personal timetable binding was explicitly confirmed.
+- Lectio school ID, student or teacher ID, optional school and account display names, connection time, and whether the personal timetable binding was explicitly confirmed. The account display name is read from the verified timetable heading and used only in the extension UI.
 - Sync settings, last attempt/success/error timestamps, and the boundary through which complete timetable coverage was confirmed.
 - Event source IDs, non-reversible content fingerprints, missing counters, and rotation state used for safe reconciliation.
 - The identifier and display name of the dedicated calendar.

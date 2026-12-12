@@ -1,6 +1,8 @@
 import { parse, type DefaultTreeAdapterMap } from "parse5";
-import type { LectioAccount, LectioEvent } from "./types";
-import { identityFromTimetableUrl, lectioIdentityKey, personalIdentityFromLinks, schoolIdFromUrl } from "./account";
+import type { LectioEvent, LectioTimetableOwner } from "./types";
+import {
+  identityFromTimetableHeader, isPersonalTimetableUrl, lectioIdentityKey, personalTimetableTitleId
+} from "./account";
 
 type Node = DefaultTreeAdapterMap["node"];
 type Element = DefaultTreeAdapterMap["element"];
@@ -269,48 +271,33 @@ function isValidTime(hour: number, minute: number): boolean {
 }
 
 function parseDateTime(tooltip: string, fallbackDay?: string): { start: string; end: string } | undefined {
-  const explicit = tooltip.match(/(\d{1,2})\/(\d{1,2})-(\d{4})\s+(\d{1,2}):(\d{2})\s+til\s+(\d{1,2}):(\d{2})/i);
+  const formatDate = (year: string, month: string, day: string) =>
+    isValidGregorianDate(Number(year), Number(month), Number(day))
+      ? `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}` : undefined;
+  const makeRange = (startDay: string | undefined, endDay: string | undefined,
+    startHour: string, startMinute: string, endHour: string, endMinute: string) => {
+    if (!startDay || !endDay || !isValidTime(Number(startHour), Number(startMinute))
+      || !isValidTime(Number(endHour), Number(endMinute))) return undefined;
+    const start = `${startDay}T${startHour.padStart(2, "0")}:${startMinute}:00`;
+    const end = `${endDay}T${endHour.padStart(2, "0")}:${endMinute}:00`;
+    return start < end ? { start, end } : undefined;
+  };
+
+  // Lectio includes the ending date when a module spans more than one day.
+  // Read the entire date range before trying the same-day time-only fallback.
+  const explicit = /(?<day>\d{1,2})\/(?<month>\d{1,2})-(?<year>\d{4})\s+(?<startHour>\d{1,2}):(?<startMinute>\d{2})\s+til\s+(?:(?<endDay>\d{1,2})\/(?<endMonth>\d{1,2})-(?<endYear>\d{4})\s+)?(?<endHour>\d{1,2}):(?<endMinute>\d{2})/i.exec(tooltip)?.groups;
   if (explicit) {
-    const [, day, month, year, startHour, startMinute, endHour, endMinute] = explicit;
-    const numericDay = Number(day);
-    const numericMonth = Number(month);
-    const numericYear = Number(year);
-    const numericStartHour = Number(startHour);
-    const numericStartMinute = Number(startMinute);
-    const numericEndHour = Number(endHour);
-    const numericEndMinute = Number(endMinute);
-    if (
-      !isValidGregorianDate(numericYear, numericMonth, numericDay)
-      || !isValidTime(numericStartHour, numericStartMinute)
-      || !isValidTime(numericEndHour, numericEndMinute)
-      || numericEndHour * 60 + numericEndMinute <= numericStartHour * 60 + numericStartMinute
-    ) return undefined;
-    return {
-      start: `${year}-${month?.padStart(2, "0")}-${day?.padStart(2, "0")}T${startHour?.padStart(2, "0")}:${startMinute}:00`,
-      end: `${year}-${month?.padStart(2, "0")}-${day?.padStart(2, "0")}T${endHour?.padStart(2, "0")}:${endMinute}:00`
-    };
+    const startDay = formatDate(explicit.year!, explicit.month!, explicit.day!);
+    const endDay = explicit.endYear === undefined
+      ? startDay : formatDate(explicit.endYear, explicit.endMonth!, explicit.endDay!);
+    return makeRange(startDay, endDay, explicit.startHour!, explicit.startMinute!, explicit.endHour!, explicit.endMinute!);
   }
 
   const timeOnly = tooltip.match(/(?:^|\s)(\d{1,2}):(\d{2})\s+til\s+(\d{1,2}):(\d{2})/i);
-  if (timeOnly && fallbackDay && /^\d{4}-\d{2}-\d{2}$/.test(fallbackDay)) {
-    const [, startHour, startMinute, endHour, endMinute] = timeOnly;
-    const [year, month, day] = fallbackDay.split("-").map(Number);
-    const numericStartHour = Number(startHour);
-    const numericStartMinute = Number(startMinute);
-    const numericEndHour = Number(endHour);
-    const numericEndMinute = Number(endMinute);
-    if (
-      !isValidGregorianDate(year!, month!, day!)
-      || !isValidTime(numericStartHour, numericStartMinute)
-      || !isValidTime(numericEndHour, numericEndMinute)
-      || numericEndHour * 60 + numericEndMinute <= numericStartHour * 60 + numericStartMinute
-    ) return undefined;
-    return {
-      start: `${fallbackDay}T${startHour?.padStart(2, "0")}:${startMinute}:00`,
-      end: `${fallbackDay}T${endHour?.padStart(2, "0")}:${endMinute}:00`
-    };
-  }
-  return undefined;
+  if (!timeOnly || !fallbackDay || !/^\d{4}-\d{2}-\d{2}$/.test(fallbackDay)) return undefined;
+  const [year, month, day] = fallbackDay.split("-");
+  const date = formatDate(year!, month!, day!);
+  return makeRange(date, date, timeOnly[1]!, timeOnly[2]!, timeOnly[3]!, timeOnly[4]!);
 }
 
 function eventTitle(node: Element, lines: string[]): string {
@@ -353,16 +340,17 @@ function visibleBrickFields(node: Element): { title: string; className: string; 
   };
 }
 
-function parseBrick(node: Element, ancestors: Element[]): LectioEvent | undefined {
-  if (!ancestors.some((ancestor) => ancestor.tagName === "table" && hasClass(ancestor, "s2skema"))) return undefined;
+function parseBrick(node: Element, dayCell: Element): LectioEvent | undefined {
   const tooltip = cleanText(getAttr(node, "data-tooltip") ?? getAttr(node, "data-additionalinfo") ?? "");
   const lines = tooltip.split("\n").map((line) => line.trim()).filter(Boolean);
-  const dayCell = ancestors.findLast((ancestor) => ancestor.tagName === "td" && getAttr(ancestor, "data-date"));
-  const dateTime = parseDateTime(tooltip, dayCell ? getAttr(dayCell, "data-date") : undefined);
+  const date = getAttr(dayCell, "data-date");
+  const dateTime = parseDateTime(tooltip, date);
   const href = getAttr(node, "href");
   const sourceId = parseSourceId(href);
-  if (!dateTime || !sourceId) return undefined;
-  if (dayCell && dateTime.start.slice(0, 10) !== getAttr(dayCell, "data-date")) return undefined;
+  if (!dateTime || !sourceId || !date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return undefined;
+  // A continuation brick can be visible on a later day, but never outside
+  // the interval attested by that brick and the verified timetable.
+  if (dateTime.start >= `${date}T24:00:00` || dateTime.end <= `${date}T00:00:00`) return undefined;
 
   const rawStatus = `${lines[0] ?? ""} ${getAttr(node, "class") ?? ""}`;
   const status: LectioEvent["status"] = /aflyst|cancelled/i.test(rawStatus)
@@ -451,7 +439,7 @@ export function parseLectioActivityDetails(
   };
 }
 
-export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio.dk/lectio/", expectedAccount?: LectioAccount): ParsedSchedule {
+export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio.dk/lectio/", expectedAccount?: LectioTimetableOwner): ParsedSchedule {
   if (/broker\.unilogin\.dk|nemlog-in\.mitid\.dk|login\.aspx/i.test(finalUrl)) {
     throw new LectioParserError("AUTH_REQUIRED", "Lectio authentication is required.");
   }
@@ -467,6 +455,10 @@ export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio
   const dates = new Set<string>();
   let eventCandidates = 0;
   let malformedCandidates = 0;
+  let personalForm: Element | undefined;
+  let formCount = 0;
+  let headingCount = 0;
+  let ownerHeading: Element | undefined;
 
   let visited = 0;
   walk(document, (node, ancestors, depth) => {
@@ -474,28 +466,39 @@ export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio
       throw new LectioParserError("UNEXPECTED_PAGE", "Lectio returned a page that was too complex.");
     }
     if (!isElement(node)) return;
+    if (expectedAccount && node.tagName === "form" && getAttr(node, "id") === "aspnetForm") formCount += 1;
+    if (expectedAccount && getAttr(node, "id") === personalTimetableTitleId) {
+      headingCount += 1;
+      ownerHeading = node;
+    }
     if (node.tagName === "table" && hasClass(node, "s2skema")) {
       scheduleTables += 1;
       if (expectedAccount) {
         const form = ancestors.findLast(ancestor => ancestor.tagName === "form");
-        const owner = form && identityFromTimetableUrl(getAttr(form, "action") ?? "", expectedAccount.schoolId, finalUrl);
-        if (!owner || lectioIdentityKey(owner) !== lectioIdentityKey(expectedAccount)) {
+        if (!form || getAttr(form, "id") !== "aspnetForm"
+          || !isPersonalTimetableUrl(getAttr(form, "action") ?? "", expectedAccount.schoolId, finalUrl)) {
           throw new LectioParserError("UNEXPECTED_PAGE", "A timetable appeared outside the verified personal timetable form.");
         }
+        personalForm = form;
       }
       structuralMarkers += 1;
     }
-    if (node.tagName === "td" && getAttr(node, "data-date") && ancestors.some(ancestor => ancestor.tagName === "table" && hasClass(ancestor, "s2skema"))) {
-      datedCells += 1;
-      dates.add(getAttr(node, "data-date")!);
-      structuralMarkers += 1;
+    if (node.tagName === "td" && getAttr(node, "data-date")) {
+      const table = ancestors.findLast(ancestor => ancestor.tagName === "table");
+      if (table && hasClass(table, "s2skema")) {
+        datedCells += 1;
+        dates.add(getAttr(node, "data-date")!);
+        structuralMarkers += 1;
+      }
     }
-    const isDatedScheduleBrick = node.tagName === "a"
-      && (hasClass(node, "s2skemabrik") || hasClass(node, "s2bgbox"))
-      && ancestors.some((ancestor) => ancestor.tagName === "td" && Boolean(getAttr(ancestor, "data-date")));
-    if (isDatedScheduleBrick) {
+    if (node.tagName === "a" && (hasClass(node, "s2skemabrik") || hasClass(node, "s2bgbox"))) {
+      const cellIndex = ancestors.findLastIndex(ancestor => ancestor.tagName === "td" && Boolean(getAttr(ancestor, "data-date")));
+      const dayCell = ancestors[cellIndex];
+      if (!dayCell) return;
+      const table = ancestors.findLast((ancestor, index) => index < cellIndex && ancestor.tagName === "table");
+      if (!table || !hasClass(table, "s2skema")) return;
       eventCandidates += 1;
-      const event = parseBrick(node, ancestors);
+      const event = parseBrick(node, dayCell);
       if (event) {
         events.push(event);
         if (events.length > MAX_SCHEDULE_EVENTS) {
@@ -515,16 +518,12 @@ export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio
   }
 
   if (expectedAccount) {
-    if (scheduleTables !== 1) throw new LectioParserError("UNEXPECTED_PAGE", "Lectio returned more than one timetable; ownership was ambiguous.");
-    const personal = personalIdentityFromLinks(findAll(document, element => element.tagName === "a")
-      .map(element => ({ href: getAttr(element, "href") ?? "", text: cleanText(textContent(element)) })), finalUrl);
-    const owners = findAll(document, element => element.tagName === "form")
-      .map(element => identityFromTimetableUrl(getAttr(element, "action") ?? "", expectedAccount.schoolId, finalUrl))
-      .filter(Boolean);
-    const expectedKey = lectioIdentityKey(expectedAccount);
-    if (schoolIdFromUrl(finalUrl) !== expectedAccount.schoolId || !personal || lectioIdentityKey(personal) !== expectedKey || !owners.length
-      || owners.some(owner => lectioIdentityKey(owner!) !== expectedKey)) {
-      throw new LectioParserError("UNEXPECTED_PAGE", "The page did not confirm both your personal identity and the displayed timetable owner. Open your own Skema and reconnect Lectio.");
+    const owner = ownerHeading && identityFromTimetableHeader(getAttr(ownerHeading, "data-lectiocontextcard"));
+    if (scheduleTables !== 1 || formCount !== 1 || headingCount !== 1 || !personalForm
+      || !findFirst(personalForm, element => element === ownerHeading)
+      || !isPersonalTimetableUrl(finalUrl, expectedAccount.schoolId) || !owner
+      || lectioIdentityKey(owner) !== lectioIdentityKey(expectedAccount)) {
+      throw new LectioParserError("UNEXPECTED_PAGE", "Lectio did not confirm the signed-in timetable owner. Open your own Skema and reconnect Lectio.");
     }
   }
 

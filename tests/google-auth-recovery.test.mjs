@@ -62,6 +62,19 @@ test('Persistent 401 is bounded, gives recovery instructions and preserves techn
   assert.equal(h.counts.tokens, 2);
 });
 
+test('A mismatched Google callback explains the build configuration failure before calendar access', async () => {
+  const h = fixture(chrome, {
+    getAuthToken: () => { throw new Error('Google OAuth failed: redirect_uri_mismatch'); }
+  });
+  await assert.rejects(new h.api.GoogleCalendarAdapter().ensureConnected(true), error => {
+    assert.equal(error.code, 'GOOGLE_AUTH_REQUIRED');
+    assert.equal(error.technicalDetail, 'redirect_uri_mismatch');
+    assert.match(error.message, /OAuth client registered for its extension ID/);
+    return true;
+  });
+  assert.equal(h.requests.length, 0);
+});
+
 test('Failed silent renewal does not open consent or create another calendar', async () => {
   const h = fixture(chrome, {
     getAuthToken: ({ interactive }, count) => {

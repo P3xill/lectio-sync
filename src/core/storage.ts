@@ -1,4 +1,4 @@
-import { lectioIdentity } from "./account";
+import { lectioIdentity, sanitizeLectioDisplayName } from "./account";
 import browser from "webextension-polyfill";
 import { sanitizeCalendarColor, sanitizeIntervalMinutes } from "./settings";
 import {
@@ -122,11 +122,14 @@ function sanitizeLectioAccount(value: unknown, fallbackConnectedAt?: string): Le
   if (!schoolId || !identity) return undefined;
 
   const schoolName = boundedString(value.schoolName, 120);
+  const displayName = sanitizeLectioDisplayName(value.displayName);
   return {
     schoolId,
     ...identity,
     ...(value.bindingVersion === 1 ? { bindingVersion: 1 as const } : {}),
+    ...(value.personalTimetable === true ? { personalTimetable: true as const } : {}),
     ...(schoolName ? { schoolName } : {}),
+    ...(displayName ? { displayName } : {}),
     connectedAt: validTimestamp(value.connectedAt)
       ?? fallbackConnectedAt
       ?? new Date().toISOString()
@@ -225,6 +228,7 @@ function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceS
     sourceSnapshots: trustedSnapshots ?? sanitizeSnapshots(stored.sourceSnapshots),
     ...(lectioAccount ? { lectioAccount } : {}),
     ...(googleCalendarId ? { googleCalendarId } : {}),
+    ...(stored.calendarReconnectRequired === true ? { calendarReconnectRequired: true as const } : {}),
     ...(googleCalendarId && googleCalendarName ? { googleCalendarName } : {}),
     ...(lastAttemptAt ? { lastAttemptAt } : {}),
     ...(lastSuccessAt ? { lastSuccessAt } : {}),
@@ -263,7 +267,7 @@ export async function setState(state: ExtensionState): Promise<void> {
   await withStateQueue(() => browser.storage.local.set({ [STATE_KEY]: sanitizeState(state) }));
 }
 
-export function patchState(patch: Partial<ExtensionState>, beforeWrite?: () => void): Promise<ExtensionState> {
+export function patchState(patch: Partial<ExtensionState>, beforeWrite?: (current: ExtensionState) => void): Promise<ExtensionState> {
   return withStateQueue(async () => {
     const current = await readState(true);
     const next: ExtensionState = {
@@ -275,12 +279,18 @@ export function patchState(patch: Partial<ExtensionState>, beforeWrite?: () => v
     // getState already validated unchanged snapshots. Revalidate only a supplied
     // replacement; avoid scanning thousands of entries for a status/settings patch.
     const sanitized = sanitizeState(next, patch.sourceSnapshots === undefined ? current.sourceSnapshots : undefined);
-    beforeWrite?.();
+    beforeWrite?.(current);
     await browser.storage.local.set({ [STATE_KEY]: sanitized });
     return sanitized;
   });
 }
 
-export async function clearState(): Promise<void> {
-  await withStateQueue(() => browser.storage.local.remove(STATE_KEY));
+export async function clearState(requireCalendarConfirmation = false): Promise<void> {
+  await withStateQueue(async () => {
+    if (requireCalendarConfirmation) {
+      // Reset all account data without allowing a cached destination to be
+      // automatically picked up by an unrelated owner after the reset.
+      await browser.storage.local.set({ [STATE_KEY]: { calendarReconnectRequired: true } });
+    } else await browser.storage.local.remove(STATE_KEY);
+  });
 }

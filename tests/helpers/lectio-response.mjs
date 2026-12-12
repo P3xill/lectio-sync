@@ -4,7 +4,6 @@
 export function schedulePage(html, account, rawUrl) {
   if (!html.includes('class="s2skema"')) return html;
   const request = new URL(rawUrl);
-  const identityUrl = `https://www.lectio.dk/lectio/${account.schoolId}/SkemaNy.aspx?${account.teacherId ? `type=laerer&laererid=${account.teacherId}` : `type=elev&elevid=${account.studentId}`}`;
   const week = request.searchParams.get('week');
   if (week) {
     const jan4 = new Date(Date.UTC(Number(week.slice(2)), 0, 4));
@@ -16,7 +15,10 @@ export function schedulePage(html, account, rawUrl) {
       html = html.replace(/<a\b[^>]*class="[^"]*(?:s2skemabrik|s2bgbox)[^"]*"[\s\S]*?<\/a>/g, '').replace(/data-date="[^"]+"/g, `data-date="${from}"`);
     }
   }
-  return `<nav><a href="${identityUrl.replaceAll('&', '&amp;')}">Mit skema</a></nav><form action="${identityUrl.replaceAll('&', '&amp;')}">${html}</form>`;
+  const context = account.teacherId ? `T${account.teacherId}` : `S${account.studentId}`;
+  return `<form id="aspnetForm" action="./SkemaNy.aspx">
+    <div id="s_m_HeaderContent_MainTitle" data-lectioContextCard="${context}">Skema</div>
+    ${html}</form>`;
 }
 
 export function fixedDate(now = () => Date.parse('2026-09-30T10:00:00Z')) {

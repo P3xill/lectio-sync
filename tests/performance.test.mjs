@@ -209,22 +209,19 @@ test('Google writes retain pacing, partial responses, and duplicate-ID recovery'
   assert.ok(starts.find(item => item.url.includes('/other?')).time - starts.find(item => item.method === 'POST').time >= 150);
 });
 
-test('A missing Google calendar is recreated with projected creation response', async () => {
-  const h = fixture(chrome, { state: { settings: { horizonWeeks: 2 } }, fetch: async (url, init) => {
+test('A missing Google calendar pauses sync instead of writing to a cached or replacement calendar', async () => {
+  const h = fixture(chrome, { state: { settings: { horizonWeeks: 2 } }, fetch: async (url) => {
     const parsed = new URL(url);
     if (parsed.hostname === 'www.lectio.dk') return new Response(url.includes('/aktivitet/') ? activity : schedule);
     if (parsed.pathname.endsWith('/calendars/calendar/events')) return new Response('missing', { status: 404 });
-    if (init.method === 'POST' && parsed.pathname.endsWith('/calendars')) {
-      assert.equal(parsed.searchParams.get('fields'), 'id');
-      return Response.json({ id: 'replacement' });
-    }
-    if (parsed.pathname.endsWith('/events') && init.method === 'POST') return Response.json({ id: JSON.parse(init.body).id });
-    return Response.json({ id: 'replacement', items: [] });
+    assert.fail('Unexpected calendar fallback');
   } });
-  const summary = await h.api.runSync(true);
-  assert.equal(summary.inserted, 1);
-  assert.equal(h.data[STATE_KEY].googleCalendarId, 'replacement');
-  assert.ok(h.requests.some(r => new URL(r.url).pathname.endsWith('/calendarList/replacement') && r.method === 'PATCH'));
+  h.data.lectioSyncOwnedGoogleCalendarV1 = 'previous-calendar';
+  await assert.rejects(h.api.runSync(true), { code: 'GOOGLE_AUTH_REQUIRED' });
+  assert.equal(h.data[STATE_KEY].googleCalendarId, undefined);
+  assert.equal(h.data[STATE_KEY].calendarReconnectRequired, true);
+  assert.ok(h.requests.some(request => request.url.includes('/calendars/calendar/events?')));
+  assert.ok(h.requests.every(request => ['GET', undefined].includes(request.method)));
 });
 
 test('Failed Google authentication is shared in flight and can be retried', async () => {
