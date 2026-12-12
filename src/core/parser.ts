@@ -494,9 +494,13 @@ export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio
     if (node.tagName === "a" && (hasClass(node, "s2skemabrik") || hasClass(node, "s2bgbox"))) {
       const cellIndex = ancestors.findLastIndex(ancestor => ancestor.tagName === "td" && Boolean(getAttr(ancestor, "data-date")));
       const dayCell = ancestors[cellIndex];
-      if (!dayCell) return;
+      if (!ancestors.some(element => element.tagName === "table" && hasClass(element, "s2skema"))) return;
       const table = ancestors.findLast((ancestor, index) => index < cellIndex && ancestor.tagName === "table");
-      if (!table || !hasClass(table, "s2skema")) return;
+      // Ignoring a brick inside the timetable can turn a layout change into
+      // evidence for deleting a lesson on an otherwise covered date.
+      if (!dayCell || !table || !hasClass(table, "s2skema")) {
+        throw new LectioParserError("UNEXPECTED_PAGE", "A schedule event had no unambiguous timetable date.");
+      }
       eventCandidates += 1;
       const event = parseBrick(node, dayCell);
       if (event) {

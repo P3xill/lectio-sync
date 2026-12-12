@@ -144,3 +144,18 @@ test('Safari colour updates address only the selected destination', async () => 
   assert.equal(calls[0].type, 'SET_COLOR');
   assert.equal(calls[0].calendarId, 'current-calendar');
 });
+
+for (const [label, html] of [
+  ['undated cell', bioBrick.replace('<a ', '</td><td><a ')],
+  ['nested dated table', bioBrick.replace('<a ', '<table><tr><td data-date="2026-09-30"><a ')
+    .replace('</a>', '</a></td></tr></table>')]
+]) {
+  test('A lesson in an ambiguous ' + label + ' cannot be mistaken for a deletion', async () => {
+    const h = await verifiedServer(chrome, { schedule: url => envelope(url, html) });
+    h.remote.push(await h.resource());
+    await assert.rejects(h.api.previewCalendarRepair(), { code: 'LECTIO_UNEXPECTED_PAGE' });
+    await assert.rejects(h.api.runSync(true), { code: 'LECTIO_UNEXPECTED_PAGE' });
+    assert.deepEqual(h.data[STATE_KEY].sourceSnapshots, {});
+    assert.equal(h.writes().length, 0);
+  });
+}
