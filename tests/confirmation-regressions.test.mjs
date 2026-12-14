@@ -237,12 +237,14 @@ async function multiWeekServer(options = {}) {
     return resource;
   };
   // Week 42 is read incompletely; week 41 is a verified empty week.
-  h.remote.push(await managed('absid:777', '2026-10-15T08:00:00+02:00', '2026-10-15T09:00:00+02:00'));
+  // 14/10 carries the marker; 15/10 in the same week was read completely.
+  h.remote.push(await managed('absid:777', '2026-10-14T12:00:00+02:00', '2026-10-14T13:00:00+02:00'));
+  h.remote.push(await managed('absid:779', '2026-10-15T08:00:00+02:00', '2026-10-15T09:00:00+02:00'));
   h.remote.push(await managed('absid:888', '2026-10-07T08:00:00+02:00', '2026-10-07T09:00:00+02:00'));
   return h;
 }
 
-test('A DATE-CLOCK entry in a later week does not stop multi-week sync, and protects that week from deletion', async () => {
+test('A DATE-CLOCK entry in a later week does not stop multi-week sync, and protects only its own day from deletion', async () => {
   const h = await multiWeekServer();
   const first = await h.api.runSync(true);
   assert.equal(first.inserted, 2);
@@ -250,9 +252,9 @@ test('A DATE-CLOCK entry in a later week does not stop multi-week sync, and prot
   const second = await h.api.runSync(true);
   assert.equal(second.inserted, 0);
   assert.equal(second.updated, 0);
-  assert.equal(second.deleted, 1, 'the missing lesson in the verified empty week is removed after two reads');
+  assert.equal(second.deleted, 2, 'missing lessons in the verified empty week and on a read day of the marker week are removed after two reads');
   const sources = h.remote.map(event => event.extendedProperties.private.sourceId).sort();
-  assert.deepEqual(sources, ['absid:123', 'absid:200', 'absid:777']);
+  assert.deepEqual(sources, ['absid:123', 'absid:200', 'absid:777'], 'only the lesson on the marker day is kept');
   assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:777'], undefined, 'an incomplete read must not count towards deletion');
   assert.ok(h.writes().every(request => request.url.includes('/calendars/calendar/')), 'writes only go to the connected calendar');
 
@@ -270,17 +272,18 @@ test('An incomplete read restarts an earlier absence count instead of completing
   assert.ok(h.remote.some(event => event.extendedProperties.private.sourceId === 'absid:777'));
 });
 
-test('Calendar repair never proposes deletion from an incomplete week', async () => {
+test('Calendar repair never proposes deletion on a day covered by a marker', async () => {
   const h = await multiWeekServer();
   const preview = await h.api.previewCalendarRepair();
   const deletes = preview.changes.filter(change => change.kind === 'delete').map(change => change.start.slice(0, 10));
-  assert.deepEqual(Array.from(deletes), ['2026-10-07']);
+  assert.deepEqual(Array.from(deletes).sort(), ['2026-10-07', '2026-10-15']);
   assert.equal(h.writes().length, 0);
 });
 
 test('An unreadable entry stops sync with an anonymous layout code and no calendar access', async () => {
   const h = await verifiedServer(core, { schedule: url => timetable({ week: new URL(url).searchParams.get('week'), rowEntries: unknownRowEntry }) });
   await assert.rejects(h.api.runSync(true), error => error.code === 'LECTIO_UNEXPECTED_PAGE'
+    && /Lectio Sync ikke kan læse sikkert/.test(error.message)
     && /LS-ENTRY ROW\.BRICK\.NO-LINK\.TT\.NONE/.test(error.technicalDetail) && !/Nytår/.test(error.technicalDetail));
   assert.equal(h.requests.filter(request => request.url.includes('googleapis')).length, 0);
 });
@@ -308,4 +311,52 @@ test('A real conflict names the differing fields, not their values', async () =>
     return week === '402026' ? lessonIn(week, 'A1') : week === '412026' ? lessonIn(week, 'B2') : timetable({ week });
   } });
   await assert.rejects(h.api.runSync(true), error => error.technicalDetail === 'LS-CONFLICT location' && h.writes().length === 0);
+});
+
+// --- Review of PR #14: multi-day evidence and per-day uncertainty ------------
+
+const safari = await compileFixture('src', 'safari');
+const safariApi = (await verifiedServer(safari)).api;
+const managedEvent = (start, end) => ({ id: 'e', sourceId: 'absid:999', status: 'confirmed',
+  content: { start: { dateTime: start }, end: { dateTime: end } } });
+const days = (from, count) => Array.from({ length: count }, (_, i) => new Date(Date.parse(`${from}T00:00:00Z`) + i * 86400000).toISOString().slice(0, 10));
+
+test('A removed multi-week activity that started before the read window is judged by the read days it overlaps', async () => {
+  const srp = managedEvent('2026-12-01T08:00:00+01:00', '2026-12-19T15:00:00+01:00');
+  const covered = new Set(days('2026-12-14', 5));
+  assert.equal((await safariApi.verifyCalendarEvidence(account, [srp], [], covered, new Set())).length, 1);
+  // A marker on one of its read days leaves it untouched.
+  assert.equal((await safariApi.verifyCalendarEvidence(account, [srp], [], covered, new Set(['2026-12-15']))).length, 0);
+  // It overlaps no read day: still no evidence.
+  await assert.rejects(safariApi.verifyCalendarEvidence(account, [srp], [], new Set(days('2027-01-04', 5)), new Set()), { code: 'LECTIO_UNEXPECTED_PAGE' });
+  // An all-day event is judged the same way.
+  const allDay = { id: 'a', sourceId: 'absid:998', status: 'confirmed', content: { start: { date: '2026-12-10' }, end: { date: '2026-12-16' } } };
+  assert.equal((await safariApi.verifyCalendarEvidence(account, [allDay], [], covered, new Set())).length, 1);
+});
+
+test('Sync and repair remove a multi-week activity that disappeared mid-period instead of failing every sync', async () => {
+  const h = await verifiedServer(core, { state: { settings: { horizonWeeks: 2 } }, schedule: url => timetable({ week: new URL(url).searchParams.get('week') }) });
+  const resource = await h.resource({ id: await h.api.stableGoogleEventId('148', '42', 'absid:999'),
+    start: { dateTime: '2026-09-21T08:00:00+02:00' }, end: { dateTime: '2026-10-09T15:00:00+02:00' } });
+  resource.extendedProperties.private.sourceId = 'absid:999';
+  h.remote.push(resource);
+  const preview = await h.api.previewCalendarRepair();
+  assert.deepEqual(Array.from(preview.changes, change => change.kind), ['delete']);
+  assert.equal((await h.api.runSync(true)).deleted, 0, 'the first absence is only counted');
+  assert.equal((await h.api.runSync(true)).deleted, 1);
+  assert.equal(h.remote.length, 0);
+});
+
+test('A FULL marker makes only the days its interval covers uncertain', () => {
+  const parsed = parse({ rowEntries: rowEntry('Ekskursion&#10;29/9-2026 10:00 til 30/9-2026 12:00') });
+  assert.deepEqual(Array.from(parsed.uncertainDates).sort(), ['2026-09-29', '2026-09-30']);
+  assert.deepEqual(Array.from(parse({ rowEntries: rowEntry('Juleferie&#10;1/10-2026') }).uncertainDates), ['2026-10-01']);
+});
+
+test('An entry in an undated cell nested inside a dated cell does not inherit its date (published 0.4.3 behaviour)', () => {
+  const nested = '<table><tr><td><a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=123" data-tooltip="Biology&#10;08:00 til 09:00">Biology</a></td></tr></table>';
+  assert.throws(() => parse({ cells: { '2026-09-30': nested } }), error => error.code === 'UNEXPECTED_PAGE' && /LS-ENTRY ROW\.BRICK\.LINK-ID/.test(error.message));
+  // With its own full interval it is a real activity and is imported from that interval.
+  const own = nested.replace('08:00 til 09:00', '30/9-2026 08:00 til 30/9-2026 09:00');
+  assert.equal(parse({ cells: { '2026-09-30': own } }).events[0].start, '2026-09-30T08:00:00');
 });

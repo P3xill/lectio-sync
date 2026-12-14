@@ -32,6 +32,7 @@ import type {
 const ALARM_NAME = "lectio-sync-periodic";
 const MAX_EVENTS_PER_SYNC = 500;
 const STALE_SYNC = Symbol("stale-sync");
+const UNKNOWN_ENTRY_MESSAGE = "Dit skema indeholder en post, som Lectio Sync ikke kan læse sikkert endnu. Ingen aftaler blev ændret. Send koden under Vis detaljer til support.";
 
 interface SyncIdentity {
   schoolId: string;
@@ -171,8 +172,7 @@ export function uniqueLectioEvents(events: LectioEvent[]): LectioEvent[] {
   for (const event of events) {
     const previous = unique.get(event.sourceId);
     if (previous && JSON.stringify(previous) !== JSON.stringify(event)) {
-      throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned conflicting versions of the same module. No calendar changes were made.",
-        conflictingFields(previous, event));
+      throw makeSafeError("LECTIO_UNEXPECTED_PAGE", UNKNOWN_ENTRY_MESSAGE, conflictingFields(previous, event));
     }
     unique.set(event.sourceId, event);
   }
@@ -229,6 +229,7 @@ async function readScheduleWeek(
         throw makeSafeError("LECTIO_AUTH_REQUIRED", "Your Lectio login has expired.");
       }
       if (attempt === 0) continue;
+      if (/LS-ENTRY|LS-CONFLICT/.test(String(error))) throw makeSafeError("LECTIO_UNEXPECTED_PAGE", UNKNOWN_ENTRY_MESSAGE, String(error));
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned an unexpected page.", String(error));
     }
   }
@@ -238,16 +239,17 @@ async function readScheduleWeek(
 
 /**
  * Read one week. Dates of a complete read go to coveredDates (evidence that a
- * missing lesson is gone). A week with known entries that are not imported
- * goes to uncertainDates instead: never evidence for deletion.
+ * missing lesson is gone). Days covered by known entries that are not imported
+ * go to uncertainDates instead: never evidence for deletion.
  */
 export async function fetchScheduleWeek(
   account: LectioTimetableOwner, weekDate: Date, fetchLectioPage: LectioPageFetcher,
   coveredDates?: Set<string>, uncertainDates?: Set<string>
 ): Promise<LectioEvent[]> {
   const parsed = await readScheduleWeek(account, weekDate, fetchLectioPage, false);
-  const target = parsed.untrackedMarkers > 0 ? uncertainDates : coveredDates;
-  for (const date of parsed.dates) target?.add(date);
+  // Only the days a marker covers are uncertain; the rest of the week was read.
+  const uncertain = new Set(parsed.uncertainDates);
+  for (const date of parsed.dates) (uncertain.has(date) ? uncertainDates : coveredDates)?.add(date);
   return parsed.events;
 }
 
@@ -256,10 +258,20 @@ export async function verifyTimetableOwner(account: LectioTimetableOwner, weekDa
   await readScheduleWeek(account, weekDate, fetchLectioPage, true);
 }
 
+/** Wall-clock [start, end) of a calendar event, including all-day events. */
+function eventSpan(content: ManagedCalendarEvent["content"]): { start: string; end?: string } | undefined {
+  const start = content?.start?.date ? `${content.start.date}T00:00:00` : calendarWallTime(content?.start);
+  if (!start) return undefined;
+  const end = content?.end?.date ? `${content.end.date}T00:00:00` : calendarWallTime(content?.end);
+  return { start, end: end && end > start ? end : undefined };
+}
+
 /**
- * Stop if a missing managed event lies on a day Lectio did not show. Returns
- * the events reconciliation may act on: events missing on a day of an
- * incomplete read are left untouched and do not count towards deletion.
+ * Stop if a missing managed event lies on no day Lectio showed. Returns the
+ * events reconciliation may act on: events missing on a day of an incomplete
+ * read are left untouched and do not count towards deletion. A multi-day
+ * event is judged by the read days it overlaps, not only by its first day,
+ * because Google lists events that started before the window.
  */
 export async function verifyCalendarEvidence(
   account: LectioTimetableOwner, existing: ManagedCalendarEvent[], desired: CalendarEventInput[], dates: Set<string>,
@@ -267,16 +279,19 @@ export async function verifyCalendarEvidence(
 ): Promise<ManagedCalendarEvent[]> {
   const present = new Set(desired.map(event => event.sourceId));
   if (__TARGET_BROWSER__ !== "safari") await verifyGoogleOwner(account, existing);
+  const readDays = [...dates, ...uncertainDates];
   const untouched = new Set<ManagedCalendarEvent>();
   for (const event of existing) {
     if (event.status === "cancelled" || present.has(event.sourceId)) continue;
-    const start = event.content?.start;
-    const day = start?.date ?? calendarWallTime(start)?.slice(0, 10);
-    if (day && uncertainDates.has(day)) {
+    const span = eventSpan(event.content);
+    const overlapped = !span ? [] : span.end
+      ? readDays.filter(day => span.start < `${day}T24:00:00` && span.end! > `${day}T00:00:00`)
+      : readDays.filter(day => day === span.start.slice(0, 10));
+    if (overlapped.some(day => uncertainDates.has(day))) {
       untouched.add(event);
       continue;
     }
-    if (!day || !dates.has(day)) {
+    if (!overlapped.some(day => dates.has(day))) {
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio viste ikke dagen for et manglende modul. Ingen aftaler blev slettet.");
     }
   }

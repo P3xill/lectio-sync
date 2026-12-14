@@ -28,6 +28,8 @@ export interface ParsedSchedule {
   /** Known undated entries without an activity ID. They are not imported, and
    * a week containing one is not evidence that a missing lesson was removed. */
   untrackedMarkers: number;
+  /** The days those markers cover. Only these days are uncertain evidence. */
+  uncertainDates: string[];
 }
 
 export interface ParseScheduleOptions {
@@ -417,7 +419,12 @@ function dateOnlyDay(tooltip: string): string | undefined {
  * markers (full interval, date and clock, date only); anything else may be a
  * real activity and stops the read.
  */
-function classifyUndatedEntry(node: Element, dates: Set<string>): { marker: true } | { marker: false; layout: string } {
+function weekDays(week: { from: string; through: string }): string[] {
+  const start = Date.parse(`${week.from}T00:00:00Z`);
+  return Array.from({ length: 7 }, (_, index) => new Date(start + index * 86_400_000).toISOString().slice(0, 10));
+}
+
+function classifyUndatedEntry(node: Element, dates: Set<string>): { marker: true; days: string[] } | { marker: false; layout: string } {
   const layout = entryLayout("ROW", node);
   if (!hasClass(node, "s2skemabrik") || entryLinkShape(node) !== "NO-LINK") return { marker: false, layout };
   const tooltip = entryTooltip(node);
@@ -427,7 +434,8 @@ function classifyUndatedEntry(node: Element, dates: Set<string>): { marker: true
   if (shape === "FULL") {
     const range = parseDateTime(tooltip);
     if (!range) return { marker: false, layout: `${layout}.INVALID` };
-    return overlapsWeek(range, week) ? { marker: true } : { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
+    if (!overlapsWeek(range, week)) return { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
+    return { marker: true, days: weekDays(week).filter(day => range.start < `${day}T24:00:00` && range.end > `${day}T00:00:00`) };
   }
   if (shape !== "DATE-CLOCK" && shape !== "DATE") return { marker: false, layout };
   // The clock is not imported. Its position (e.g. after "kl.") does not
@@ -435,7 +443,7 @@ function classifyUndatedEntry(node: Element, dates: Set<string>): { marker: true
   const day = dateOnlyDay(tooltip);
   if (!day) return { marker: false, layout: `${layout}.BAD-DATE` };
   if (shape === "DATE-CLOCK" && !hasClockOfDay(tooltip)) return { marker: false, layout: `${layout}.BAD-CLOCK` };
-  return day >= week.from && day < week.through ? { marker: true } : { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
+  return day >= week.from && day < week.through ? { marker: true, days: [day] } : { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
 }
 
 function hasClockOfDay(tooltip: string): boolean {
@@ -602,6 +610,7 @@ export function parseLectioSchedule(
   const undatedEntries: Element[] = [];
   const problems: string[] = [];
   let untrackedMarkers = 0;
+  const uncertainDates = new Set<string>();
   let personalForm: Element | undefined;
   let formCount = 0;
   let headingCount = 0;
@@ -640,8 +649,11 @@ export function parseLectioSchedule(
     }
     if (node.tagName === "a" && (hasClass(node, "s2skemabrik") || hasClass(node, "s2bgbox"))) {
       if (options.ownerOnly) return;
-      const cellIndex = ancestors.findLastIndex(ancestor => ancestor.tagName === "td" && Boolean(getAttr(ancestor, "data-date")));
-      const dayCell = ancestors[cellIndex];
+      // As in the published 0.4.3: only the nearest cell may date an entry.
+      // An undated cell nested in a dated one does not inherit its date.
+      const cellIndex = ancestors.findLastIndex(ancestor => ancestor.tagName === "td");
+      const nearestCell = ancestors[cellIndex];
+      const dayCell = nearestCell && getAttr(nearestCell, "data-date") ? nearestCell : undefined;
       if (!ancestors.some(element => element.tagName === "table" && hasClass(element, "s2skema"))) return;
       if (!dayCell) {
         // Classified after the walk, once all verified dates are known.
@@ -691,8 +703,10 @@ export function parseLectioSchedule(
       continue;
     }
     const result = classifyUndatedEntry(entry, dates);
-    if (result.marker) untrackedMarkers += 1;
-    else problems.push(result.layout);
+    if (result.marker) {
+      untrackedMarkers += 1;
+      for (const day of result.days) uncertainDates.add(day);
+    } else problems.push(result.layout);
   }
   if (problems.length > 0) throw layoutError(problems);
 
@@ -704,5 +718,5 @@ export function parseLectioSchedule(
     }
     deduplicated.set(event.sourceId, event);
   }
-  return { events: [...deduplicated.values()], dates: [...dates], structuralMarkers, untrackedMarkers };
+  return { events: [...deduplicated.values()], dates: [...dates], structuralMarkers, untrackedMarkers, uncertainDates: [...uncertainDates] };
 }
