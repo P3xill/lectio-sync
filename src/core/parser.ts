@@ -649,8 +649,10 @@ export function parseLectioSchedule(
     }
     if (node.tagName === "a" && (hasClass(node, "s2skemabrik") || hasClass(node, "s2bgbox"))) {
       if (options.ownerOnly) return;
-      // As in the published 0.4.3: only the nearest cell may date an entry.
-      // An undated cell nested in a dated one does not inherit its date.
+      // Only the nearest cell may date an entry. An undated cell nested in a
+      // dated one is a layout we have not seen, so its entry does not borrow
+      // the outer date: it is classified as undated, where it is imported
+      // only from its own full interval or stops the read with a layout code.
       const cellIndex = ancestors.findLastIndex(ancestor => ancestor.tagName === "td");
       const nearestCell = ancestors[cellIndex];
       const dayCell = nearestCell && getAttr(nearestCell, "data-date") ? nearestCell : undefined;

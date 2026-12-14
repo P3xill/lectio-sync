@@ -266,10 +266,36 @@ function eventSpan(content: ManagedCalendarEvent["content"]): { start: string; e
   return { start, end: end && end > start ? end : undefined };
 }
 
+/** Monday (YYYY-MM-DD) of the ISO week holding a day. */
+function isoWeekMonday(day: string): string {
+  const date = new Date(`${day.slice(0, 10)}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+  return date.toISOString().slice(0, 10);
+}
+
+function addDays(day: string, count: number): string {
+  const date = new Date(`${day}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + count);
+  return date.toISOString().slice(0, 10);
+}
+
+/** Mondays of every ISO week an event's [start, end) touches. */
+function eventWeeks(span: { start: string; end?: string }): string[] {
+  const first = isoWeekMonday(span.start);
+  const lastMoment = span.end ? new Date(Date.parse(`${span.end}Z`) - 1).toISOString() : span.start;
+  const last = isoWeekMonday(lastMoment);
+  const weeks: string[] = [];
+  for (let week = first; week <= last && weeks.length <= 60; ) {
+    weeks.push(week);
+    week = addDays(week, 7);
+  }
+  return weeks;
+}
+
 /**
- * Stop if a missing managed event lies on no day Lectio showed. Returns the
+ * Stop if a missing managed event lies in a week Lectio did not show. Returns the
  * events reconciliation may act on: events missing on a day of an incomplete
- * read are left untouched and do not count towards deletion. A multi-day
+ * read, or on a day a read week does not show, are left untouched and do not count towards deletion. A multi-day
  * event is judged by the read days it overlaps, not only by its first day,
  * because Google lists events that started before the window.
  */
@@ -280,6 +306,10 @@ export async function verifyCalendarEvidence(
   const present = new Set(desired.map(event => event.sourceId));
   if (__TARGET_BROWSER__ !== "safari") await verifyGoogleOwner(account, existing);
   const readDays = [...dates, ...uncertainDates];
+  // A week counts as read only when Lectio showed all of its weekdays.
+  const readDaySet = new Set(readDays);
+  const readWeeks = new Set([...new Set(readDays.map(isoWeekMonday))]
+    .filter(monday => [0, 1, 2, 3, 4].every(offset => readDaySet.has(addDays(monday, offset)))));
   const untouched = new Set<ManagedCalendarEvent>();
   for (const event of existing) {
     if (event.status === "cancelled" || present.has(event.sourceId)) continue;
@@ -292,6 +322,13 @@ export async function verifyCalendarEvidence(
       continue;
     }
     if (!overlapped.some(day => dates.has(day))) {
+      // On a day Lectio does not show (such as a weekend) in weeks whose
+      // weekdays it all showed: no evidence either way, so leave it untouched like an uncertain
+      // day instead of blocking every sync until the day has passed.
+      if (span && eventWeeks(span).every(week => readWeeks.has(week))) {
+        untouched.add(event);
+        continue;
+      }
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio viste ikke dagen for et manglende modul. Ingen aftaler blev slettet.");
     }
   }

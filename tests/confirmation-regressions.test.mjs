@@ -353,10 +353,39 @@ test('A FULL marker makes only the days its interval covers uncertain', () => {
   assert.deepEqual(Array.from(parse({ rowEntries: rowEntry('Juleferie&#10;1/10-2026') }).uncertainDates), ['2026-10-01']);
 });
 
-test('An entry in an undated cell nested inside a dated cell does not inherit its date (published 0.4.3 behaviour)', () => {
+test('An entry in an undated cell nested inside a dated cell does not inherit its date', () => {
   const nested = '<table><tr><td><a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=123" data-tooltip="Biology&#10;08:00 til 09:00">Biology</a></td></tr></table>';
   assert.throws(() => parse({ cells: { '2026-09-30': nested } }), error => error.code === 'UNEXPECTED_PAGE' && /LS-ENTRY ROW\.BRICK\.LINK-ID/.test(error.message));
   // With its own full interval it is a real activity and is imported from that interval.
   const own = nested.replace('08:00 til 09:00', '30/9-2026 08:00 til 30/9-2026 09:00');
   assert.equal(parse({ cells: { '2026-09-30': own } }).events[0].start, '2026-09-30T08:00:00');
+});
+
+test('A removed weekend-only event in a read week is left untouched, not blocking sync', async () => {
+  const weekdays = new Set(days('2026-12-14', 5));
+  const saturday = managedEvent('2026-12-19T10:00:00+01:00', '2026-12-19T14:00:00+01:00');
+  assert.equal((await safariApi.verifyCalendarEvidence(account, [saturday], [], weekdays, new Set())).length, 0);
+  const allDaySunday = { id: 's', sourceId: 'absid:997', status: 'confirmed', content: { start: { date: '2026-12-20' }, end: { date: '2026-12-21' } } };
+  assert.equal((await safariApi.verifyCalendarEvidence(account, [allDaySunday], [], weekdays, new Set())).length, 0);
+  // Weekdays only uncertain still counts as a read week.
+  assert.equal((await safariApi.verifyCalendarEvidence(account, [saturday], [], new Set(), weekdays)).length, 0);
+});
+
+test('A removed event in a week Lectio was not read for still stops sync', async () => {
+  const weekdays = new Set(days('2026-12-14', 5));
+  await assert.rejects(safariApi.verifyCalendarEvidence(account, [managedEvent('2026-12-26T10:00:00+01:00', '2026-12-26T14:00:00+01:00')], [], weekdays, new Set()), { code: 'LECTIO_UNEXPECTED_PAGE' });
+  // A weekend event reaching into an unread week is not covered either.
+  await assert.rejects(safariApi.verifyCalendarEvidence(account, [managedEvent('2026-12-19T10:00:00+01:00', '2026-12-22T14:00:00+01:00')], [], weekdays, new Set()), { code: 'LECTIO_UNEXPECTED_PAGE' });
+});
+
+test('Sync and repair leave a removed weekend event alone instead of failing', async () => {
+  const h = await verifiedServer(core, { state: { settings: { horizonWeeks: 2 } }, schedule: url => timetable({ week: new URL(url).searchParams.get('week') }) });
+  const resource = await h.resource({ id: await h.api.stableGoogleEventId('148', '42', 'absid:996'),
+    start: { dateTime: '2026-10-03T10:00:00+02:00' }, end: { dateTime: '2026-10-03T14:00:00+02:00' } });
+  resource.extendedProperties.private.sourceId = 'absid:996';
+  h.remote.push(resource);
+  assert.deepEqual(Array.from((await h.api.previewCalendarRepair()).changes, change => change.kind), []);
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  assert.equal(h.remote.length, 1);
 });
