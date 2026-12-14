@@ -1,5 +1,6 @@
 import { parse, type DefaultTreeAdapterMap } from "parse5";
 import type { LectioEvent, LectioTimetableOwner } from "./types";
+import { conflictingFields } from "./conflict";
 import {
   identityFromTimetableHeader, isPersonalTimetableUrl, lectioIdentityKey, personalTimetableTitleId
 } from "./account";
@@ -24,6 +25,16 @@ export interface ParsedSchedule {
   events: LectioEvent[];
   dates: string[];
   structuralMarkers: number;
+  /** Known undated entries without an activity ID. They are not imported, and
+   * a week containing one is not evidence that a missing lesson was removed. */
+  untrackedMarkers: number;
+  /** The days those markers cover. Only these days are uncertain evidence. */
+  uncertainDates: string[];
+}
+
+export interface ParseScheduleOptions {
+  /** Verify school, page, owner and dates only; do not read the modules. */
+  ownerOnly?: boolean;
 }
 
 export interface ParsedActivityDetails {
@@ -258,6 +269,25 @@ function parseSourceId(href: string | undefined): string | undefined {
   }
 }
 
+/**
+ * The activity link without page state such as Lectio's prevurl, which names
+ * the week it was shown in. The same activity seen in two weeks must be equal.
+ */
+function canonicalActivityUrl(href: string | undefined): string | undefined {
+  if (!href) return undefined;
+  try {
+    const url = new URL(href, "https://www.lectio.dk");
+    if (url.protocol !== "https:" || url.hostname !== "www.lectio.dk") return undefined;
+    for (const key of ["absid", "aftaleid", "ProeveholdId", "proeveholdid", "aktivitetid"]) {
+      const value = url.searchParams.get(key);
+      if (value && /^\d{1,32}$/.test(value)) return `${url.origin}${url.pathname}?${key}=${value}`;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function isValidGregorianDate(year: number, month: number, day: number): boolean {
   if (!Number.isInteger(year) || year < 1 || year > 9_999 || month < 1 || month > 12 || day < 1) return false;
   const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
@@ -340,10 +370,132 @@ function visibleBrickFields(node: Element): { title: string; className: string; 
   };
 }
 
-function parseBrick(node: Element, dayCell: Element): LectioEvent | undefined {
+const ACTIVITY_ID_PATTERN = /absid|aftaleid|proeveholdid|aktivitetid/i;
+const EXPLICIT_RANGE_PATTERN = /\d{1,2}\/\d{1,2}-\d{4}\s+\d{1,2}:\d{2}\s+til\s+/i;
+
+type TooltipShape = "FULL" | "DATE-CLOCK" | "DATE" | "DATES" | "CLOCK" | "CLOCKS" | "NONE";
+
+/** Describe an entry's structure only. Never include its text, link or IDs. */
+function entryLinkShape(node: Element): "LINK-ID" | "LINK-NOID" | "ID-ATTR" | "NO-LINK" {
+  const href = getAttr(node, "href");
+  if (href !== undefined) return parseSourceId(href) ? "LINK-ID" : "LINK-NOID";
+  const idAttribute = node.attrs.some(({ name, value }) =>
+    !["class", "data-tooltip", "data-additionalinfo"].includes(name)
+    && (ACTIVITY_ID_PATTERN.test(name) || ACTIVITY_ID_PATTERN.test(value)));
+  return idAttribute ? "ID-ATTR" : "NO-LINK";
+}
+
+function tooltipShape(tooltip: string): TooltipShape {
+  if (EXPLICIT_RANGE_PATTERN.test(tooltip)) return "FULL";
+  const dates = tooltip.match(/\d{1,2}\/\d{1,2}-\d{4}/g)?.length ?? 0;
+  const clocks = tooltip.match(/(?:^|[^\d:])\d{1,2}:\d{2}(?![\d:])/g)?.length ?? 0;
+  if (dates > 1) return "DATES";
+  if (clocks > 1) return "CLOCKS";
+  if (dates === 1) return clocks === 1 ? "DATE-CLOCK" : "DATE";
+  return clocks === 1 ? "CLOCK" : "NONE";
+}
+
+function entryTooltip(node: Element): string {
+  return cleanText(getAttr(node, "data-tooltip") ?? getAttr(node, "data-additionalinfo") ?? "");
+}
+
+function entryLayout(zone: "ROW" | "CELL", node: Element): string {
+  const kind = hasClass(node, "s2skemabrik") ? "BRICK" : "BGBOX";
+  return `${zone}.${kind}.${entryLinkShape(node)}.TT.${tooltipShape(entryTooltip(node))}`;
+}
+
+/** The day of a date-only heading, e.g. "24/12-2026" (an all-day marker), if valid. */
+function dateOnlyDay(tooltip: string): string | undefined {
+  const match = /(\d{1,2})\/(\d{1,2})-(\d{4})/.exec(tooltip);
+  if (!match) return undefined;
+  const [, day, month, year] = match.map(Number) as number[];
+  if (!isValidGregorianDate(year!, month!, day!)) return undefined;
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+/**
+ * Lectio also uses the brick class for entries in a row without a dated day
+ * column. Only three observed shapes without any activity reference are known
+ * markers (full interval, date and clock, date only); anything else may be a
+ * real activity and stops the read.
+ */
+function weekDays(week: { from: string; through: string }): string[] {
+  const start = Date.parse(`${week.from}T00:00:00Z`);
+  return Array.from({ length: 7 }, (_, index) => new Date(start + index * 86_400_000).toISOString().slice(0, 10));
+}
+
+function classifyUndatedEntry(node: Element, dates: Set<string>): { marker: true; days: string[] } | { marker: false; layout: string } {
+  const layout = entryLayout("ROW", node);
+  if (!hasClass(node, "s2skemabrik") || entryLinkShape(node) !== "NO-LINK") return { marker: false, layout };
+  const tooltip = entryTooltip(node);
+  const shape = tooltipShape(tooltip);
+  const week = shownWeek(dates);
+  if (!week) return { marker: false, layout };
+  if (shape === "FULL") {
+    const range = parseDateTime(tooltip);
+    if (!range) return { marker: false, layout: `${layout}.INVALID` };
+    if (!overlapsWeek(range, week)) return { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
+    return { marker: true, days: weekDays(week).filter(day => range.start < `${day}T24:00:00` && range.end > `${day}T00:00:00`) };
+  }
+  if (shape !== "DATE-CLOCK" && shape !== "DATE") return { marker: false, layout };
+  // The clock is not imported. Its position (e.g. after "kl.") does not
+  // matter, but it must look like a time of day.
+  const day = dateOnlyDay(tooltip);
+  if (!day) return { marker: false, layout: `${layout}.BAD-DATE` };
+  if (shape === "DATE-CLOCK" && !hasClockOfDay(tooltip)) return { marker: false, layout: `${layout}.BAD-CLOCK` };
+  return day >= week.from && day < week.through ? { marker: true, days: [day] } : { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
+}
+
+function hasClockOfDay(tooltip: string): boolean {
+  const match = /(?:^|[^\d:])(\d{1,2}):(\d{2})(?![\d:])/.exec(tooltip);
+  if (!match) return false;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  return isValidTime(hour, minute) || (hour === 24 && minute === 0);
+}
+
+function layoutError(problems: string[]): LectioParserError {
+  const counts = new Map<string, number>();
+  for (const problem of problems) counts.set(problem, (counts.get(problem) ?? 0) + 1);
+  const summary = [...counts].sort(([a], [b]) => a.localeCompare(b)).slice(0, 6)
+    .map(([layout, count]) => `LS-ENTRY ${layout} ×${count}`).join("; ");
+  return new LectioParserError("UNEXPECTED_PAGE", `Lectio returned malformed schedule events. ${summary}`);
+}
+
+/**
+ * A real activity (a link with an activity ID and an explicit date and time
+ * interval) that Lectio shows in the undated row, e.g. a multi-day trip. It is
+ * imported from its own interval, which must overlap the verified week.
+ */
+function parseUndatedActivity(node: Element, dates: Set<string>): LectioEvent | undefined {
+  if (!hasClass(node, "s2skemabrik") || entryLinkShape(node) !== "LINK-ID") return undefined;
+  const tooltip = entryTooltip(node);
+  if (tooltipShape(tooltip) !== "FULL") return undefined;
+  const range = parseDateTime(tooltip);
+  const week = shownWeek(dates);
+  if (!range || !week || !overlapsWeek(range, week)) return undefined;
+  return parseBrick(node, range.start.slice(0, 10));
+}
+
+/** Monday through Sunday of the week whose dated columns the page shows. */
+function shownWeek(dates: Set<string>): { from: string; through: string } | undefined {
+  const first = [...dates].sort()[0];
+  if (!first || !/^\d{4}-\d{2}-\d{2}$/.test(first)) return undefined;
+  const day = new Date(`${first}T00:00:00Z`);
+  if (Number.isNaN(day.getTime())) return undefined;
+  const monday = day.getTime() - ((day.getUTCDay() || 7) - 1) * 86_400_000;
+  const iso = (time: number) => new Date(time).toISOString().slice(0, 10);
+  return { from: iso(monday), through: iso(monday + 7 * 86_400_000) };
+}
+
+/** Multi-day entries can start in an earlier week and still be shown in this one. */
+function overlapsWeek(range: { start: string; end: string }, week: { from: string; through: string }): boolean {
+  return range.start < `${week.through}T00:00:00` && range.end > `${week.from}T00:00:00`;
+}
+
+function parseBrick(node: Element, date: string | undefined): LectioEvent | undefined {
   const tooltip = cleanText(getAttr(node, "data-tooltip") ?? getAttr(node, "data-additionalinfo") ?? "");
   const lines = tooltip.split("\n").map((line) => line.trim()).filter(Boolean);
-  const date = getAttr(dayCell, "data-date");
   const dateTime = parseDateTime(tooltip, date);
   const href = getAttr(node, "href");
   const sourceId = parseSourceId(href);
@@ -383,7 +535,7 @@ function parseBrick(node: Element, dayCell: Element): LectioEvent | undefined {
     teacher: visible?.teacher ?? boundedText(valueAfterLabel(lines, /^Lærer(?:e)?\s*:/i), 300),
     homework: metadataConflict ? undefined : homework,
     status,
-    sourceUrl: href ? new URL(href, "https://www.lectio.dk").toString() : undefined
+    sourceUrl: canonicalActivityUrl(href)
   };
 }
 
@@ -439,7 +591,9 @@ export function parseLectioActivityDetails(
   };
 }
 
-export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio.dk/lectio/", expectedAccount?: LectioTimetableOwner): ParsedSchedule {
+export function parseLectioSchedule(
+  html: string, finalUrl = "https://www.lectio.dk/lectio/", expectedAccount?: LectioTimetableOwner, options: ParseScheduleOptions = {}
+): ParsedSchedule {
   if (/broker\.unilogin\.dk|nemlog-in\.mitid\.dk|login\.aspx/i.test(finalUrl)) {
     throw new LectioParserError("AUTH_REQUIRED", "Lectio authentication is required.");
   }
@@ -453,8 +607,10 @@ export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio
   let scheduleTables = 0;
   let datedCells = 0;
   const dates = new Set<string>();
-  let eventCandidates = 0;
-  let malformedCandidates = 0;
+  const undatedEntries: Element[] = [];
+  const problems: string[] = [];
+  let untrackedMarkers = 0;
+  const uncertainDates = new Set<string>();
   let personalForm: Element | undefined;
   let formCount = 0;
   let headingCount = 0;
@@ -492,33 +648,41 @@ export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio
       }
     }
     if (node.tagName === "a" && (hasClass(node, "s2skemabrik") || hasClass(node, "s2bgbox"))) {
-      const cellIndex = ancestors.findLastIndex(ancestor => ancestor.tagName === "td" && Boolean(getAttr(ancestor, "data-date")));
-      const dayCell = ancestors[cellIndex];
+      if (options.ownerOnly) return;
+      // Only the nearest cell may date an entry. An undated cell nested in a
+      // dated one is a layout we have not seen, so its entry does not borrow
+      // the outer date: it is classified as undated, where it is imported
+      // only from its own full interval or stops the read with a layout code.
+      const cellIndex = ancestors.findLastIndex(ancestor => ancestor.tagName === "td");
+      const nearestCell = ancestors[cellIndex];
+      const dayCell = nearestCell && getAttr(nearestCell, "data-date") ? nearestCell : undefined;
       if (!ancestors.some(element => element.tagName === "table" && hasClass(element, "s2skema"))) return;
+      if (!dayCell) {
+        // Classified after the walk, once all verified dates are known.
+        undatedEntries.push(node);
+        return;
+      }
       const table = ancestors.findLast((ancestor, index) => index < cellIndex && ancestor.tagName === "table");
       // Ignoring a brick inside the timetable can turn a layout change into
       // evidence for deleting a lesson on an otherwise covered date.
-      if (!dayCell || !table || !hasClass(table, "s2skema")) {
-        throw new LectioParserError("UNEXPECTED_PAGE", "A schedule event had no unambiguous timetable date.");
+      if (!table || !hasClass(table, "s2skema")) {
+        problems.push(`NESTED.${entryLayout("CELL", node)}`);
+        return;
       }
-      eventCandidates += 1;
-      const event = parseBrick(node, dayCell);
+      const event = parseBrick(node, getAttr(dayCell, "data-date"));
       if (event) {
         events.push(event);
         if (events.length > MAX_SCHEDULE_EVENTS) {
           throw new LectioParserError("UNEXPECTED_PAGE", "Lectio returned too many schedule events.");
         }
       } else {
-        malformedCandidates += 1;
+        problems.push(entryLayout("CELL", node));
       }
     }
   });
 
   if (scheduleTables === 0 || datedCells === 0) {
     throw new LectioParserError("UNEXPECTED_PAGE", "Lectio returned a page without schedule markers.");
-  }
-  if (eventCandidates > 0 && malformedCandidates > 0) {
-    throw new LectioParserError("UNEXPECTED_PAGE", "Lectio returned malformed schedule events.");
   }
 
   if (expectedAccount) {
@@ -531,11 +695,30 @@ export function parseLectioSchedule(html: string, finalUrl = "https://www.lectio
     }
   }
 
+  for (const entry of undatedEntries) {
+    const activity = parseUndatedActivity(entry, dates);
+    if (activity) {
+      events.push(activity);
+      if (events.length > MAX_SCHEDULE_EVENTS) {
+        throw new LectioParserError("UNEXPECTED_PAGE", "Lectio returned too many schedule events.");
+      }
+      continue;
+    }
+    const result = classifyUndatedEntry(entry, dates);
+    if (result.marker) {
+      untrackedMarkers += 1;
+      for (const day of result.days) uncertainDates.add(day);
+    } else problems.push(result.layout);
+  }
+  if (problems.length > 0) throw layoutError(problems);
+
   const deduplicated = new Map<string, LectioEvent>();
   for (const event of events) {
     const previous = deduplicated.get(event.sourceId);
-    if (previous && JSON.stringify(previous) !== JSON.stringify(event)) throw new LectioParserError("UNEXPECTED_PAGE", "Lectio returned conflicting information for the same module.");
+    if (previous && JSON.stringify(previous) !== JSON.stringify(event)) {
+      throw new LectioParserError("UNEXPECTED_PAGE", `Lectio returned conflicting information for the same module. ${conflictingFields(previous, event)}`);
+    }
     deduplicated.set(event.sourceId, event);
   }
-  return { events: [...deduplicated.values()], dates: [...dates], structuralMarkers };
+  return { events: [...deduplicated.values()], dates: [...dates], structuralMarkers, untrackedMarkers, uncertainDates: [...uncertainDates] };
 }

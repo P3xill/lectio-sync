@@ -30,9 +30,15 @@ export async function verifiedServer(bundle, options = {}) {
     }
     const query = new URL(url).searchParams;
     // Return unmarked events too to verify client-side private-event protection.
+    // Like Google, list every event that overlaps the window, including events
+    // that started before it.
     const items = query.has('timeMin') ? remote.filter(event => {
       const start = event.start?.dateTime ?? event.start?.date;
-      return !start || start >= query.get('timeMin').slice(0,10) && start < query.get('timeMax').slice(0,10);
+      if (!start) return true;
+      const end = event.end?.dateTime ?? event.end?.date;
+      const from = Date.parse(start);
+      const through = end ? Date.parse(end) : from + 1;
+      return through > Date.parse(query.get('timeMin')) && from < Date.parse(query.get('timeMax'));
     }) : remote;
     return Response.json({ id: 'calendar', items });
   } });

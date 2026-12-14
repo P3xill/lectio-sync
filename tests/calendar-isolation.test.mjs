@@ -145,8 +145,19 @@ test('Safari colour updates address only the selected destination', async () => 
   assert.equal(calls[0].calendarId, 'current-calendar');
 });
 
+test('A lesson with an activity ID and a full interval in an undated cell is kept, never deleted', async () => {
+  // Since 0.4.4 such an entry is imported from its own interval (observed live
+  // as LS-ENTRY ROW.BRICK.LINK-ID.TT.FULL), so it cannot look missing.
+  const h = await verifiedServer(chrome, { schedule: url => envelope(url, bioBrick.replace('<a ', '</td><td><a ')) });
+  const original = await h.resource();
+  h.remote.push(original);
+  for (let i = 0; i < 2; i++) assert.equal((await h.api.runSync(true)).deleted, 0);
+  assert.equal((await h.api.previewCalendarRepair()).changes.filter(change => change.kind === 'delete').length, 0);
+  assert.equal(h.remote.length, 1);
+  assert.equal(h.writes().filter(request => request.method === 'DELETE').length, 0);
+});
+
 for (const [label, html] of [
-  ['undated cell', bioBrick.replace('<a ', '</td><td><a ')],
   ['nested dated table', bioBrick.replace('<a ', '<table><tr><td data-date="2026-09-30"><a ')
     .replace('</a>', '</a></td></tr></table>')]
 ]) {

@@ -4,7 +4,7 @@ import type { LectioIdentity } from "./core/types";
 import browser from "webextension-polyfill";
 import { sanitizeCalendarColor, sanitizeIntervalMinutes } from "./core/settings";
 import { clearState, getState, getStateSummary, patchState } from "./core/storage";
-import { acquireCalendarMaintenance, ALARM_NAME, assertCalendarConnectionGeneration, cancelCalendarConnection, connectCalendar, fetchScheduleWeek, getCalendarConnectionGeneration, runSync, scheduleNextSync, updateCalendarColor } from "./core/sync-engine";
+import { acquireCalendarMaintenance, ALARM_NAME, assertCalendarConnectionGeneration, cancelCalendarConnection, connectCalendar, getCalendarConnectionGeneration, runSync, scheduleNextSync, updateCalendarColor, verifyTimetableOwner } from "./core/sync-engine";
 import { GoogleCalendarAdapter } from "./core/google-calendar";
 import { SafariCalendarAdapter } from "./core/safari-calendar";
 import { toRuntimeSafeError } from "./core/runtime-error";
@@ -37,6 +37,24 @@ let lectioSetupGeneration = 0;
 const SETUP_LOGIN_KEY = "lectioSetupLogin";
 let setupLogin: { tabId: number; expiresAt: number; notified?: boolean } | undefined;
 let setupLoginLoaded: Promise<void> | undefined;
+// Set by "← Tilbage". A timetable reported later by an open Lectio tab must not
+// reappear as a suggestion until the user starts setup again.
+const SETUP_DISMISSED_KEY = "lectioSetupDismissed";
+let setupDismissed: boolean | undefined;
+
+async function isSetupDismissed(): Promise<boolean> {
+  if (setupDismissed === undefined) {
+    const saved = await browser.storage.session?.get(SETUP_DISMISSED_KEY).catch(() => undefined);
+    setupDismissed ??= saved?.[SETUP_DISMISSED_KEY] === true;
+  }
+  return setupDismissed;
+}
+
+async function setSetupDismissed(dismissed: boolean): Promise<void> {
+  setupDismissed = dismissed;
+  if (dismissed) await browser.storage.session?.set({ [SETUP_DISMISSED_KEY]: true }).catch(() => undefined);
+  else await browser.storage.session?.remove(SETUP_DISMISSED_KEY).catch(() => undefined);
+}
 
 function loadSetupLogin(): Promise<void> {
   return setupLoginLoaded ??= (async () => {
@@ -100,8 +118,9 @@ function currentCandidate(): LectioCandidate | undefined {
 }
 async function offerLectioAccount(schoolId: string, identity: LectioIdentity, schoolName?: string, displayName?: string): Promise<void> {
   const generation = lectioSetupGeneration;
+  const dismissed = await isSetupDismissed();
   const state = await getState();
-  if (generation !== lectioSetupGeneration) return;
+  if (generation !== lectioSetupGeneration || dismissed || setupDismissed) return;
   if (hasVerifiedLectioBinding(state.lectioAccount) && !setupRequested) return;
   displayName = sanitizeLectioDisplayName(displayName);
   const key = `${schoolId}:${lectioIdentityKey(identity)}`;
@@ -214,9 +233,12 @@ async function handleMessage(message: RuntimeMessage, sender: RuntimeSender = {}
         if (candidate) await setLectioConfirmationBadge("");
         return { ok: true, data: { ...state, sourceSnapshots: {}, calendarConnectionPending: Boolean(calendarConnectionRequest), lectioCandidate: candidate, lectioSetupPending: Boolean(currentSetupLogin()) } };
       }
-      case "CANCEL_LECTIO_CONFIRMATION":
+      case "CANCEL_LECTIO_CONFIRMATION": {
+        const dismissing = setSetupDismissed(true);
         await cancelLectioSetup();
+        await dismissing;
         return { ok: true, data: await getState() };
+      }
       case "START_LECTIO_SETUP": {
         if (lectioSenderUrl(sender)) throw new Error("Open Lectio setup from the extension.");
         await startLectioSetup();
@@ -230,7 +252,8 @@ async function handleMessage(message: RuntimeMessage, sender: RuntimeSender = {}
         const generation = lectioSetupGeneration;
         // A tab can show the previous login's timetable even after the live
         // session changes. Never persist an owner based on that tab alone.
-        await fetchScheduleWeek({ schoolId: candidate.schoolId, ...identity }, new Date(), createLectioPageFetcher());
+        // Modules are read by sync; one unknown entry must not block this check.
+        await verifyTimetableOwner({ schoolId: candidate.schoolId, ...identity }, new Date(), createLectioPageFetcher());
         if (generation !== lectioSetupGeneration || currentCandidate()?.token !== candidate.token) {
           throw new Error("Timetable confirmation expired. Open your own Skema and try again.");
         }
@@ -484,6 +507,7 @@ async function openLectioTab(): Promise<LectioTab | undefined> {
 }
 
 async function startLectioSetup(): Promise<void> {
+  await setSetupDismissed(false);
   await loadSetupLogin();
   const resuming = currentSetupLogin();
   await cancelLectioSetup();
