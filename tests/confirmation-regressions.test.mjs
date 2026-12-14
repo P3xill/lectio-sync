@@ -1,0 +1,311 @@
+// Regressions for "Lectio returned an unexpected page." during timetable
+// confirmation and multi-week sync. All Lectio pages here are synthetic.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { account, compileFixture, fixture, STATE_KEY } from './helpers/performance-fixture.mjs';
+import { verifiedServer } from './helpers/verified-server.mjs';
+
+const ownUrl = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx';
+const CURRENT_WEEK = '402026'; // The fixture clock is Wednesday 2026-09-30.
+
+function weekDates(week) {
+  const jan4 = new Date(Date.UTC(Number(week.slice(2)), 0, 4));
+  const monday = new Date(jan4.getTime() + ((Number(week.slice(0, 2)) - 1) * 7 - ((jan4.getUTCDay() || 7) - 1)) * 86400000);
+  return Array.from({ length: 5 }, (_, day) => new Date(monday.getTime() + day * 86400000).toISOString().slice(0, 10));
+}
+
+/** A personal timetable page with a separate row of undated entries above the dated day columns. */
+function timetable({ week = CURRENT_WEEK, owner = 'S42', rowEntries = '', cells = {} } = {}) {
+  return `<form id="aspnetForm" action="./SkemaNy.aspx">
+    <div id="s_m_HeaderContent_MainTitle" data-lectioContextCard="${owner}">Eleven Test Elev, 2x - Skema</div>
+    <table class="s2skema">
+      <tr><td class="s2module-info">${rowEntries}</td></tr>
+      <tr>${weekDates(week).map(date => `<td data-date="${date}">${cells[date] ?? ''}</td>`).join('')}</tr>
+    </table></form>`;
+}
+
+const lesson = (id, date, from = '08:00', to = '09:00', title = 'Biology') => {
+  const [y, m, d] = date.split('-').map(Number);
+  return `<a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=${id}" data-tooltip="${title}&#10;${d}/${m}-${y} ${from} til ${to}&#10;Hold: 2x Bi">${title}</a>`;
+};
+const rowEntry = (tooltip, attrs = '') => `<a class="s2skemabrik s2brik"${attrs} data-tooltip="${tooltip}">Fællesarrangement</a>`;
+
+// --- 1. "← Tilbage" followed by a late timetable detection ------------------
+
+const startup = {};
+for (const target of ['chrome', 'firefox', 'safari']) startup[target] = await compileFixture('src', target, { startup: true });
+
+function sessionStore() {
+  const data = {};
+  return { data, get: async key => ({ [key]: data[key] }), set: async values => { Object.assign(data, values); }, remove: async key => { delete data[key]; } };
+}
+
+function setupFixture(target, { lectioAccount, session, respond }) {
+  const tab = { id: 1, url: ownUrl, active: true };
+  const page = url => {
+    const reply = respond?.(url) ?? { html: timetable() };
+    return { status: reply.status ?? 200, ok: (reply.status ?? 200) === 200, type: 'basic', url: reply.url ?? url, html: reply.html };
+  };
+  const h = fixture(startup[target], {
+    state: { lectioAccount, googleCalendarId: undefined, status: 'not_configured' },
+    tabs: [tab], session, rawLectio: true,
+    sendMessage: async (_id, message) => message.type === 'LECTIO_FETCH_PAGE'
+      ? page(message.url)
+      : { url: ownUrl, studentId: '42', displayName: 'Test Elev', identityEvidence: 'personal-timetable-v1' },
+    fetch: async url => {
+      const reply = page(url);
+      const response = new Response(reply.html, { status: reply.status });
+      Object.defineProperty(response, 'url', { value: reply.url });
+      return response;
+    }
+  });
+  h.browser.action = { openPopup: async () => {}, setBadgeText: async () => {} };
+  return { h, tab };
+}
+
+const lateNotice = { type: 'LECTIO_PAGE_SEEN', url: ownUrl, studentId: '42', identityEvidence: 'personal-timetable-v1' };
+
+for (const [who, lectioAccount] of [['new user', undefined], ['upgraded user with a legacy binding', { ...account, personalTimetable: undefined }]]) {
+  for (const target of ['chrome', 'firefox', 'safari']) {
+    test(`${target}, ${who}: Back keeps a suggested timetable dismissed until setup is started again`, async () => {
+      const session = sessionStore();
+      const { h, tab } = setupFixture(target, { lectioAccount, session });
+      const started = (await h.send({ type: 'START_LECTIO_SETUP' })).data;
+      assert.equal(started.lectioCandidate?.studentId, '42');
+
+      await h.send({ type: 'CANCEL_LECTIO_CONFIRMATION' });
+      // The Lectio tab reports the timetable after the user pressed Back.
+      await h.send(lateNotice, { url: ownUrl, tab });
+      assert.equal((await h.send({ type: 'GET_POPUP_STATE' })).data.lectioCandidate, undefined);
+      assert.equal((await h.send({ type: 'GET_POPUP_STATE' })).data.lectioCandidate, undefined);
+
+      // The background worker restarts while the popup is closed.
+      const restarted = setupFixture(target, { lectioAccount, session }).h;
+      await restarted.send(lateNotice, { url: ownUrl, tab });
+      assert.equal((await restarted.send({ type: 'GET_POPUP_STATE' })).data.lectioCandidate, undefined);
+
+      // Only an explicit new setup offers it again.
+      const again = (await restarted.send({ type: 'START_LECTIO_SETUP' })).data;
+      assert.equal(again.lectioCandidate?.studentId, '42');
+      assert.equal(h.data[STATE_KEY].lectioAccount?.personalTimetable, undefined);
+      assert.equal(restarted.data[STATE_KEY].lectioAccount?.personalTimetable, undefined);
+    });
+  }
+}
+
+// --- 2. Confirmation verifies the owner, not every module -------------------
+
+async function confirm(target, respond) {
+  const { h } = setupFixture(target, { lectioAccount: undefined, session: sessionStore(), respond });
+  const started = (await h.send({ type: 'START_LECTIO_SETUP' })).data;
+  assert.ok(started.lectioCandidate, 'setup must offer the timetable');
+  const result = await h.send({ type: 'CONFIRM_LECTIO_ACCOUNT', token: started.lectioCandidate.token });
+  return { h, result };
+}
+
+const unknownRowEntry = rowEntry('Nytår');
+const withWeek = url => new URL(url).searchParams.get('week');
+
+const accepted = {
+  'an entry in the undated row that cannot be read': url => ({ html: timetable({ week: withWeek(url), rowEntries: unknownRowEntry }) }),
+  'a verified week whose final URL has no week parameter': () => ({ url: ownUrl, html: timetable({ week: CURRENT_WEEK }) }),
+  'a verified, empty holiday week without week parameter': () => ({ url: ownUrl, html: timetable({ week: CURRENT_WEEK }) })
+};
+const rejected = {
+  'no week parameter and dates from another week': () => ({ url: ownUrl, html: timetable({ week: '412026' }) }),
+  'an explicit, different week parameter': () => ({ url: `${ownUrl}?week=412026`, html: timetable({ week: '412026' }) }),
+  'an explicit, different week with the requested dates': () => ({ url: `${ownUrl}?week=412026`, html: timetable({ week: CURRENT_WEEK }) }),
+  "a classmate's timetable": url => ({ html: timetable({ week: withWeek(url), owner: 'S99' }) }),
+  'a teacher with the same number': url => ({ html: timetable({ week: withWeek(url), owner: 'T42' }) }),
+  'another school': url => ({ url: url.replace('/148/', '/149/'), html: timetable({ week: withWeek(url) }) }),
+  'another person viewed by URL': url => ({ url: `${url}&type=elev&elevid=99`, html: timetable({ week: withWeek(url) }) }),
+  'the login page': () => ({ url: 'https://www.lectio.dk/lectio/148/login.aspx', html: '<form>Log ind med MitID</form>' }),
+  'a truncated response without the owner': url => ({ html: timetable({ week: withWeek(url) }).replace(/<div id="s_m_HeaderContent_MainTitle"[\s\S]*$/, '') })
+};
+
+for (const target of ['chrome', 'firefox', 'safari']) {
+  for (const [label, respond] of Object.entries(accepted)) {
+    test(`${target}: confirmation accepts ${label}`, async () => {
+      const { h, result } = await confirm(target, respond);
+      assert.equal(result.ok, true, JSON.stringify(result.error));
+      assert.equal(h.data[STATE_KEY].lectioAccount.personalTimetable, true);
+      assert.equal(h.data[STATE_KEY].lectioAccount.studentId, '42');
+    });
+  }
+  for (const [label, respond] of Object.entries(rejected)) {
+    test(`${target}: confirmation rejects ${label}`, async () => {
+      const { h, result } = await confirm(target, respond);
+      assert.equal(result.ok, false);
+      assert.equal(h.data[STATE_KEY].lectioAccount, undefined);
+    });
+  }
+}
+
+// --- 3. Undated entries without activity ID in a later week ------------------
+
+const core = await compileFixture();
+const { parseLectioSchedule } = (await verifiedServer(core)).api;
+const parse = (options) => parseLectioSchedule(timetable(options), `${ownUrl}?week=${options.week ?? CURRENT_WEEK}`, account);
+
+test('Known undated entries without activity ID are counted, not imported', () => {
+  const full = parse({ rowEntries: rowEntry('Fællesarrangement&#10;30/9-2026 10:00 til 12:00'), cells: { '2026-09-30': lesson(123, '2026-09-30') } });
+  assert.equal(full.events.length, 1);
+  assert.equal(full.untrackedMarkers, 1);
+  const dateClock = parse({ rowEntries: rowEntry('Fællesarrangement&#10;1/10-2026 10:00') });
+  assert.equal(dateClock.events.length, 0);
+  assert.equal(dateClock.untrackedMarkers, 1);
+  // Observed live 14/12-2026: LS-ENTRY ROW.BRICK.NO-LINK.TT.DATE ×6 (all-day markers).
+  const allDay = parse({ rowEntries: Array.from({ length: 5 }, (_, day) => rowEntry(`Juleferie&#10;${28 + day > 30 ? day - 2 : 28 + day}/${28 + day > 30 ? 10 : 9}-2026`)).join(''),
+    cells: { '2026-09-30': lesson(123, '2026-09-30') } });
+  assert.equal(allDay.events.length, 1);
+  assert.equal(allDay.untrackedMarkers, 5);
+  // Observed live 14/12-2026: LS-ENTRY ROW.BRICK.NO-LINK.TT.DATE-CLOCK.INVALID ×2
+  // (a date and a clock, not adjacent or at the end of the day).
+  for (const tooltip of ['Afslutning&#10;1/10-2026 kl. 10:00', 'Afslutning&#10;10:00&#10;1/10-2026', 'Nytår&#10;1/10-2026 24:00']) {
+    assert.equal(parse({ rowEntries: rowEntry(tooltip) }).untrackedMarkers, 1, tooltip);
+  }
+  // Observed live 14/12-2026: LS-ENTRY ROW.BRICK.LINK-ID.TT.FULL ×1, a real
+  // activity in the undated row. It is imported from its own interval.
+  const trip = '<a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=900" data-tooltip="Ekskursion&#10;30/9-2026 08:00 til 2/10-2026 16:00&#10;Hold: 2x">Ekskursion</a>';
+  const imported = parse({ rowEntries: trip });
+  assert.equal(imported.untrackedMarkers, 0);
+  assert.deepEqual([imported.events.length, imported.events[0].sourceId, imported.events[0].start, imported.events[0].end],
+    [1, 'absid:900', '2026-09-30T08:00:00', '2026-10-02T16:00:00']);
+  // A trip that started the week before is still shown, and identical in both weeks.
+  const started = parse({ rowEntries: trip.replace('30/9-2026', '25/9-2026') });
+  assert.equal(started.events[0].start, '2026-09-25T08:00:00');
+  // Observed live 14/12-2026: LS-ENTRY ROW.BRICK.NO-LINK.TT.FULL.OUTSIDE-WEEK ×7,
+  // markers whose interval overlaps the week without starting on a shown day.
+  for (const tooltip of ['Juleferie&#10;25/9-2026 08:00 til 2/10-2026 16:00', 'Weekend&#10;3/10-2026 10:00 til 3/10-2026 12:00', 'Lørdag&#10;3/10-2026 10:00']) {
+    assert.equal(parse({ rowEntries: rowEntry(tooltip) }).untrackedMarkers, 1, tooltip);
+  }
+  const plain = parse({ cells: { '2026-09-30': lesson(123, '2026-09-30') } });
+  assert.equal(plain.untrackedMarkers, 0);
+});
+
+const mustReject = {
+  'ROW.BRICK.LINK-ID': rowEntry('Biology&#10;1/10-2026 10:00', ' href="/lectio/148/aktivitet/aktivitetforside2.aspx?absid=55"'),
+  'ROW.BRICK.LINK-ID.TT.FULL.OUTSIDE-WEEK': rowEntry('Ekskursion&#10;14/10-2026 08:00 til 16/10-2026 16:00', ' href="/lectio/148/SkemaNy.aspx?absid=900"'),
+  'ROW.BRICK.LINK-ID.TT.FULL.INVALID': rowEntry('Ekskursion&#10;1/10-2026 16:00 til 1/10-2026 08:00', ' href="/lectio/148/SkemaNy.aspx?absid=900"'),
+  'ROW.BRICK.LINK-NOID': rowEntry('Biology&#10;1/10-2026 10:00', ' href="/lectio/148/SkemaNy.aspx"'),
+  'ROW.BRICK.ID-ATTR': rowEntry('Biology&#10;1/10-2026 10:00', ' data-absid="55"'),
+  'ROW.BRICK.NO-LINK.TT.DATE.OUTSIDE-WEEK': rowEntry('Juleferie&#10;24/12-2026'),
+  'ROW.BRICK.NO-LINK.TT.DATE.INVALID': rowEntry('Juleferie&#10;31/9-2026'),
+  'ROW.BRICK.NO-LINK.TT.DATES': rowEntry('Juleferie&#10;1/10-2026 til 2/10-2026'),
+  'ROW.BRICK.LINK-ID.TT.DATE': rowEntry('Biology&#10;1/10-2026', ' href="/lectio/148/aktivitet/aktivitetforside2.aspx?absid=55"'),
+  'ROW.BRICK.NO-LINK.TT.NONE': rowEntry('Nytår'),
+  'ROW.BRICK.NO-LINK.TT.CLOCKS': rowEntry('Uklart&#10;1/10-2026 10:00 12:00'),
+  'ROW.BRICK.NO-LINK.TT.DATE-CLOCK.OUTSIDE-WEEK': rowEntry('Senere&#10;14/10-2026 10:00'),
+  'ROW.BRICK.NO-LINK.TT.FULL.OUTSIDE-WEEK': rowEntry('Senere&#10;14/10-2026 10:00 til 12:00'),
+  'ROW.BRICK.NO-LINK.TT.FULL.OUTSIDE-WEEK (ended the week before)': rowEntry('Før&#10;20/9-2026 10:00 til 28/9-2026 00:00'),
+  'ROW.BRICK.NO-LINK.TT.DATE-CLOCK.BAD-DATE': rowEntry('Ugyldig&#10;31/9-2026 10:00'),
+  'ROW.BRICK.NO-LINK.TT.DATE-CLOCK.BAD-CLOCK': rowEntry('Ugyldig&#10;1/10-2026 kl. 25:00'),
+  'ROW.BGBOX.NO-LINK.TT.DATE-CLOCK (not the known shape)': '<a class="s2bgbox" data-tooltip="X&#10;1/10-2026 10:00">X</a>'
+};
+for (const [code, entry] of Object.entries(mustReject)) {
+  test(`An undated entry that may be a real activity is rejected with a layout code: ${code}`, () => {
+    assert.throws(() => parse({ rowEntries: entry }), error => error.code === 'UNEXPECTED_PAGE' && /LS-ENTRY [A-Z.-]+/.test(error.message) && !/absid|55|Biology/.test(error.message));
+  });
+}
+
+for (const [label, cell] of Object.entries({
+  'without a link': '<a class="s2skemabrik" data-tooltip="Biology&#10;30/9-2026 08:00 til 09:00">Biology</a>',
+  'with an invalid time': lesson(123, '2026-09-30', '08:00', '25:00'),
+  'with an ambiguous time': '<a class="s2skemabrik" href="/lectio/148/aktivitet/aktivitetforside2.aspx?absid=123" data-tooltip="Biology&#10;30/9-2026 08:00">Biology</a>'
+})) {
+  test(`A dated activity ${label} still stops the read`, () => {
+    assert.throws(() => parse({ cells: { '2026-09-30': cell } }), error => error.code === 'UNEXPECTED_PAGE' && /LS-ENTRY CELL\./.test(error.message));
+  });
+}
+
+async function multiWeekServer(options = {}) {
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4 } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      if (week === '402026') return timetable({ week, cells: { '2026-09-30': lesson(123, '2026-09-30') } });
+      if (week === '422026') return timetable({ week,
+        rowEntries: rowEntry('Fællesarrangement&#10;14/10-2026 10:00'),
+        cells: { '2026-10-14': lesson(200, '2026-10-14', '08:00', '09:00', 'Chemistry') } });
+      return timetable({ week }); // verified, empty weeks (week 41 is the autumn holiday)
+    },
+    ...options
+  });
+  const managed = async (sourceId, start, end) => {
+    const resource = await h.resource({ id: await h.api.stableGoogleEventId('148', '42', sourceId), start: { dateTime: start }, end: { dateTime: end } });
+    resource.extendedProperties.private.sourceId = sourceId;
+    return resource;
+  };
+  // Week 42 is read incompletely; week 41 is a verified empty week.
+  h.remote.push(await managed('absid:777', '2026-10-15T08:00:00+02:00', '2026-10-15T09:00:00+02:00'));
+  h.remote.push(await managed('absid:888', '2026-10-07T08:00:00+02:00', '2026-10-07T09:00:00+02:00'));
+  return h;
+}
+
+test('A DATE-CLOCK entry in a later week does not stop multi-week sync, and protects that week from deletion', async () => {
+  const h = await multiWeekServer();
+  const first = await h.api.runSync(true);
+  assert.equal(first.inserted, 2);
+  assert.equal(first.deleted, 0);
+  const second = await h.api.runSync(true);
+  assert.equal(second.inserted, 0);
+  assert.equal(second.updated, 0);
+  assert.equal(second.deleted, 1, 'the missing lesson in the verified empty week is removed after two reads');
+  const sources = h.remote.map(event => event.extendedProperties.private.sourceId).sort();
+  assert.deepEqual(sources, ['absid:123', 'absid:200', 'absid:777']);
+  assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:777'], undefined, 'an incomplete read must not count towards deletion');
+  assert.ok(h.writes().every(request => request.url.includes('/calendars/calendar/')), 'writes only go to the connected calendar');
+
+  const third = await h.api.runSync(true);
+  assert.deepEqual([third.inserted, third.updated, third.deleted], [0, 0, 0], 'no duplicates on repeat');
+  assert.equal(h.remote.length, 3);
+});
+
+test('An incomplete read restarts an earlier absence count instead of completing it', async () => {
+  const h = await multiWeekServer({ state: { settings: { horizonWeeks: 4 }, sourceSnapshots: {
+    'absid:777': { fingerprint: 'old', missingStreak: 1, lastSeenAt: '2026-09-01T00:00:00.000Z' }
+  } } });
+  await h.api.runSync(true);
+  assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:777'].missingStreak, 0);
+  assert.ok(h.remote.some(event => event.extendedProperties.private.sourceId === 'absid:777'));
+});
+
+test('Calendar repair never proposes deletion from an incomplete week', async () => {
+  const h = await multiWeekServer();
+  const preview = await h.api.previewCalendarRepair();
+  const deletes = preview.changes.filter(change => change.kind === 'delete').map(change => change.start.slice(0, 10));
+  assert.deepEqual(Array.from(deletes), ['2026-10-07']);
+  assert.equal(h.writes().length, 0);
+});
+
+test('An unreadable entry stops sync with an anonymous layout code and no calendar access', async () => {
+  const h = await verifiedServer(core, { schedule: url => timetable({ week: new URL(url).searchParams.get('week'), rowEntries: unknownRowEntry }) });
+  await assert.rejects(h.api.runSync(true), error => error.code === 'LECTIO_UNEXPECTED_PAGE'
+    && /LS-ENTRY ROW\.BRICK\.NO-LINK\.TT\.NONE/.test(error.technicalDetail) && !/Nytår/.test(error.technicalDetail));
+  assert.equal(h.requests.filter(request => request.url.includes('googleapis')).length, 0);
+});
+
+test('A multi-day activity shown in two weeks with week-specific links is imported once', async () => {
+  // Lectio adds the week a link was shown in (prevurl) to activity links.
+  const trip = week => `<a class="s2skemabrik" href="/lectio/148/aktivitet/aktivitetforside2.aspx?absid=900&amp;prevurl=SkemaNy.aspx%3fweek%3d${week}" data-tooltip="Udveksling&#10;1/10-2026 08:00 til 6/10-2026 16:00&#10;Hold: 2x">Udveksling</a>`;
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 2, includeTitle: false, includeDescription: false } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      return timetable({ week, rowEntries: ['402026', '412026'].includes(week) ? trip(week) : '' });
+    }
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  assert.equal((await h.api.runSync(true)).inserted, 0);
+  assert.equal(h.remote.length, 1);
+  assert.equal(h.requests.filter(request => request.url.includes('/aktivitet/')).length, 0);
+});
+
+test('A real conflict names the differing fields, not their values', async () => {
+  const lessonIn = (week, room) => timetable({ week, rowEntries: `<a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=900" data-tooltip="Udveksling&#10;1/10-2026 08:00 til 6/10-2026 16:00&#10;Lokale: ${room}">Udveksling</a>` });
+  const h = await verifiedServer(core, { state: { settings: { horizonWeeks: 2 } }, schedule: url => {
+    const week = new URL(url).searchParams.get('week');
+    return week === '402026' ? lessonIn(week, 'A1') : week === '412026' ? lessonIn(week, 'B2') : timetable({ week });
+  } });
+  await assert.rejects(h.api.runSync(true), error => error.technicalDetail === 'LS-CONFLICT location' && h.writes().length === 0);
+});

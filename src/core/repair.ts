@@ -36,7 +36,8 @@ async function readRepair() {
   const window = { timeMin: copenhagenDayStart(addWeeks(base, -LOOKBACK_WEEKS)), timeMax: copenhagenDayStart(addWeeks(base, state.settings.horizonWeeks + 1)) };
   const fetchPage = createLectioPageFetcher();
   const coveredDates = new Set<string>();
-  const weeks = await mapConcurrent(offsets, 4, offset => fetchScheduleWeek(account, addWeeks(base, offset), fetchPage, coveredDates));
+  const uncertainDates = new Set<string>();
+  const weeks = await mapConcurrent(offsets, 4, offset => fetchScheduleWeek(account, addWeeks(base, offset), fetchPage, coveredDates, uncertainDates));
   const sources = uniqueLectioEvents(weeks.flat());
   if (sources.length > MAX_REPAIR_EVENTS) throw new Error("Too many modules to repair safely in one review.");
   const enriched = state.settings.includeTitle || state.settings.includeDescription
@@ -45,11 +46,12 @@ async function readRepair() {
   const desired = state.settings.cancellationMode === "remove" ? calendar.filter(event => event.lectioStatus !== "cancelled") : calendar;
   const existing = await adapter().listManaged(state.googleCalendarId!, window);
   if (existing.length > MAX_REPAIR_EVENTS) throw new Error("Too many calendar events to repair safely in one review.");
-  await verifyCalendarEvidence(account, existing, desired, coveredDates);
+  // Events missing from an incomplete week are neither proposed nor changed.
+  const reconcilable = await verifyCalendarEvidence(account, existing, desired, coveredDates, uncertainDates);
   // Explicit repair reviews can remove confirmed obsolete managed events now;
   // scheduled synchronization retains its two-observation safeguard.
-  const confirmedMissing = Object.fromEntries(existing.map(event => [event.sourceId, { fingerprint: event.fingerprint ?? "unknown", missingStreak: 1, lastSeenAt: new Date().toISOString() }]));
-  const reconciliation = reconcileEvents(desired, existing, confirmedMissing, new Date().toISOString());
+  const confirmedMissing = Object.fromEntries(reconcilable.map(event => [event.sourceId, { fingerprint: event.fingerprint ?? "unknown", missingStreak: 1, lastSeenAt: new Date().toISOString() }]));
+  const reconciliation = reconcileEvents(desired, reconcilable, confirmedMissing, new Date().toISOString());
   if (reconciliation.operations.length > MAX_REPAIR_EVENTS) throw new Error("Too many changes to repair safely in one review.");
   const byId = new Map(existing.map(event => [event.id, event]));
   const changes: RepairPreview["changes"] = [];
@@ -66,7 +68,7 @@ async function readRepair() {
   const digest = await fingerprint({ key, settings: state.settings, window,
     desired: [...desired].sort((a,b) => a.sourceId.localeCompare(b.sourceId)),
     existing: [...existing].sort((a,b) => a.id.localeCompare(b.id)) });
-  return { state, key, digest, window, reconciliation, changes, covered: new Set([...calendar.map(event => event.sourceId), ...existing.map(event => event.sourceId)]) };
+  return { state, key, digest, window, reconciliation, changes, covered: new Set([...calendar.map(event => event.sourceId), ...reconcilable.map(event => event.sourceId)]) };
 }
 
 async function performRepairPreview(): Promise<RepairPreview> {

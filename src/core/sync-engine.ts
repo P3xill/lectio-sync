@@ -16,6 +16,8 @@ import {
   LectioPageTooLargeError,
   LectioSessionTabError
 } from "./lectio-session";
+import type { ParsedSchedule } from "./parser";
+import { conflictingFields } from "./conflict";
 import { getState, getStateSummary, patchState } from "./storage";
 import type {
   CalendarEventInput,
@@ -168,13 +170,18 @@ export function uniqueLectioEvents(events: LectioEvent[]): LectioEvent[] {
   const unique = new Map<string, LectioEvent>();
   for (const event of events) {
     const previous = unique.get(event.sourceId);
-    if (previous && JSON.stringify(previous) !== JSON.stringify(event)) throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned conflicting versions of the same module. No calendar changes were made.");
+    if (previous && JSON.stringify(previous) !== JSON.stringify(event)) {
+      throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned conflicting versions of the same module. No calendar changes were made.",
+        conflictingFields(previous, event));
+    }
     unique.set(event.sourceId, event);
   }
   return [...unique.values()];
 }
 
-export async function fetchScheduleWeek(account: LectioTimetableOwner, weekDate: Date, fetchLectioPage: LectioPageFetcher, coveredDates?: Set<string>): Promise<LectioEvent[]> {
+async function readScheduleWeek(
+  account: LectioTimetableOwner, weekDate: Date, fetchLectioPage: LectioPageFetcher, ownerOnly: boolean
+): Promise<ParsedSchedule> {
   const params = new URLSearchParams({ week: lectioWeekValue(weekDate) });
   const url = `https://www.lectio.dk/lectio/${encodeURIComponent(account.schoolId)}/SkemaNy.aspx?${params}`;
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -201,19 +208,22 @@ export async function fetchScheduleWeek(account: LectioTimetableOwner, weekDate:
     try {
       // parse5 is substantial; initialize it only when a sync has HTML to parse.
       const { parseLectioSchedule } = await import("./parser");
-      if (!isPersonalTimetableUrl(response.url, account.schoolId)
-        || new URL(response.url).searchParams.get("week") !== params.get("week")) {
+      // A final URL without a week is accepted only because the dates below
+      // must independently place the page in the requested week.
+      const finalWeek = isPersonalTimetableUrl(response.url, account.schoolId)
+        ? new URL(response.url).searchParams.get("week") : undefined;
+      if (finalWeek === undefined || (finalWeek !== null && finalWeek !== params.get("week"))) {
         throw new Error("Lectio returned a different timetable than requested.");
       }
-      const parsed = parseLectioSchedule(response.html, response.url, account);
+      const parsed = parseLectioSchedule(response.html, response.url, account, { ownerOnly });
       const from = getIsoWeek(weekDate).monday.toISOString().slice(0, 10);
       const through = addWeeks(getIsoWeek(weekDate).monday, 1).toISOString().slice(0, 10);
-      if (parsed.dates.some(date => !/^\d{4}-\d{2}-\d{2}$/.test(date) || date < from || date >= through)
+      if (parsed.dates.length === 0
+        || parsed.dates.some(date => !/^\d{4}-\d{2}-\d{2}$/.test(date) || date < from || date >= through)
         || parsed.events.some(event => event.end <= `${from}T00:00:00` || event.start >= `${through}T00:00:00`)) {
         throw new Error("Lectio returned timetable contents for a different week.");
       }
-      for (const date of parsed.dates) coveredDates?.add(date);
-      return parsed.events;
+      return parsed;
     } catch (error) {
       if (lectioParserErrorCode(error) === "AUTH_REQUIRED") {
         throw makeSafeError("LECTIO_AUTH_REQUIRED", "Your Lectio login has expired.");
@@ -226,19 +236,51 @@ export async function fetchScheduleWeek(account: LectioTimetableOwner, weekDate:
   throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned an unexpected page.");
 }
 
+/**
+ * Read one week. Dates of a complete read go to coveredDates (evidence that a
+ * missing lesson is gone). A week with known entries that are not imported
+ * goes to uncertainDates instead: never evidence for deletion.
+ */
+export async function fetchScheduleWeek(
+  account: LectioTimetableOwner, weekDate: Date, fetchLectioPage: LectioPageFetcher,
+  coveredDates?: Set<string>, uncertainDates?: Set<string>
+): Promise<LectioEvent[]> {
+  const parsed = await readScheduleWeek(account, weekDate, fetchLectioPage, false);
+  const target = parsed.untrackedMarkers > 0 ? uncertainDates : coveredDates;
+  for (const date of parsed.dates) target?.add(date);
+  return parsed.events;
+}
+
+/** Confirm school, personal timetable, owner/role and week, without reading modules. */
+export async function verifyTimetableOwner(account: LectioTimetableOwner, weekDate: Date, fetchLectioPage: LectioPageFetcher): Promise<void> {
+  await readScheduleWeek(account, weekDate, fetchLectioPage, true);
+}
+
+/**
+ * Stop if a missing managed event lies on a day Lectio did not show. Returns
+ * the events reconciliation may act on: events missing on a day of an
+ * incomplete read are left untouched and do not count towards deletion.
+ */
 export async function verifyCalendarEvidence(
-  account: LectioTimetableOwner, existing: ManagedCalendarEvent[], desired: CalendarEventInput[], dates: Set<string>
-): Promise<void> {
+  account: LectioTimetableOwner, existing: ManagedCalendarEvent[], desired: CalendarEventInput[], dates: Set<string>,
+  uncertainDates: Set<string> = new Set()
+): Promise<ManagedCalendarEvent[]> {
   const present = new Set(desired.map(event => event.sourceId));
   if (__TARGET_BROWSER__ !== "safari") await verifyGoogleOwner(account, existing);
+  const untouched = new Set<ManagedCalendarEvent>();
   for (const event of existing) {
     if (event.status === "cancelled" || present.has(event.sourceId)) continue;
     const start = event.content?.start;
     const day = start?.date ?? calendarWallTime(start)?.slice(0, 10);
+    if (day && uncertainDates.has(day)) {
+      untouched.add(event);
+      continue;
+    }
     if (!day || !dates.has(day)) {
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio viste ikke dagen for et manglende modul. Ingen aftaler blev slettet.");
     }
   }
+  return existing.filter(event => !untouched.has(event));
 }
 
 function trustedActivityUrl(rawUrl: string | undefined, schoolId: string, sourceId: string): string | undefined {
@@ -452,10 +494,11 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     );
     const fetchLectioPage = createLectioPageFetcher();
     const coveredDates = new Set<string>();
+    const uncertainDates = new Set<string>();
     const weeks = await mapConcurrent(offsets, 4, (offset) => fetchScheduleWeek(
       lectioAccount,
       addWeeks(baseMonday, offset),
-      fetchLectioPage, coveredDates
+      fetchLectioPage, coveredDates, uncertainDates
     ));
     const desiredSource = weeks.flat();
 
@@ -497,8 +540,9 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       throw makeSafeError("GOOGLE_AUTH_REQUIRED", "The connected calendar is unavailable. Reconnect your calendar before synchronization.");
     }
     const uniqueExisting = [...new Map(existing.map((event) => [event.id, event])).values()];
+    let reconcilable: ManagedCalendarEvent[];
     try {
-      await verifyCalendarEvidence(lectioAccount, uniqueExisting, desired, coveredDates);
+      reconcilable = await verifyCalendarEvidence(lectioAccount, uniqueExisting, desired, coveredDates, uncertainDates);
     } catch (error) {
       if (error instanceof CalendarOwnerMismatch) {
         calendarMissing = true;
@@ -507,7 +551,7 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       throw error;
     }
     const nowIso = new Date().toISOString();
-    const reconciliation = reconcileEvents(desired, uniqueExisting, state.sourceSnapshots, nowIso);
+    const reconciliation = reconcileEvents(desired, reconcilable, state.sourceSnapshots, nowIso);
     // A module may have moved to a week outside the rotating sample.
     // Rebuild the plan from a complete read before issuing any writes.
     if (!completeHorizon && reconciliation.operations.some(operation => operation.kind === "delete")) {
@@ -537,11 +581,17 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
 
     const covered = new Set([
       ...calendarSource.map((event) => event.sourceId),
-      ...uniqueExisting.map((event) => event.sourceId)
+      ...reconcilable.map((event) => event.sourceId)
     ]);
     const nextSnapshots: Record<string, SourceSnapshotState> = { ...state.sourceSnapshots };
     for (const sourceId of covered) delete nextSnapshots[sourceId];
     Object.assign(nextSnapshots, reconciliation.nextSnapshots);
+    // An incomplete read restarts the absence count instead of continuing it.
+    const reconciled = new Set(reconcilable);
+    for (const event of uniqueExisting) {
+      const snapshot = nextSnapshots[event.sourceId];
+      if (!reconciled.has(event) && snapshot?.missingStreak) nextSnapshots[event.sourceId] = { ...snapshot, missingStreak: 0 };
+    }
     for (const event of calendarSource) {
       const snapshot = nextSnapshots[event.sourceId];
       nextSnapshots[event.sourceId] = {
