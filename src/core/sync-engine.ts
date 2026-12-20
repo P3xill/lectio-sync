@@ -237,6 +237,10 @@ async function readScheduleWeek(
   throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned an unexpected page.");
 }
 
+export function scheduleCoverage() {
+  return { coveredDates: new Set<string>(), uncertainDates: new Set<string>(), skippedClockRows: false };
+}
+
 /**
  * Read one week. Dates of a complete read go to coveredDates (evidence that a
  * missing lesson is gone). Days covered by known entries that are not imported
@@ -244,12 +248,16 @@ async function readScheduleWeek(
  */
 export async function fetchScheduleWeek(
   account: LectioTimetableOwner, weekDate: Date, fetchLectioPage: LectioPageFetcher,
-  coveredDates?: Set<string>, uncertainDates?: Set<string>
+  coverage = scheduleCoverage()
 ): Promise<LectioEvent[]> {
   const parsed = await readScheduleWeek(account, weekDate, fetchLectioPage, false);
-  // Only the days a marker covers are uncertain; the rest of the week was read.
-  const uncertain = new Set(parsed.uncertainDates);
-  for (const date of parsed.dates) (uncertain.has(date) ? uncertainDates : coveredDates)?.add(date);
+  // Keep marker days even when Lectio hides their columns. A Sunday event
+  // can extend into a fully read Monday and must still be protected.
+  if (parsed.skippedClockRows) coverage.skippedClockRows = true;
+  for (const date of parsed.uncertainDates) coverage.uncertainDates.add(date);
+  for (const date of parsed.dates) {
+    if (!parsed.uncertainDates.includes(date)) coverage.coveredDates.add(date);
+  }
   return parsed.events;
 }
 
@@ -545,12 +553,11 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       state.rotationCursor
     );
     const fetchLectioPage = createLectioPageFetcher();
-    const coveredDates = new Set<string>();
-    const uncertainDates = new Set<string>();
+    const coverage = scheduleCoverage();
     const weeks = await mapConcurrent(offsets, 4, (offset) => fetchScheduleWeek(
       lectioAccount,
       addWeeks(baseMonday, offset),
-      fetchLectioPage, coveredDates, uncertainDates
+      fetchLectioPage, coverage
     ));
     const desiredSource = weeks.flat();
 
@@ -594,7 +601,7 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     const uniqueExisting = [...new Map(existing.map((event) => [event.id, event])).values()];
     let reconcilable: ManagedCalendarEvent[];
     try {
-      reconcilable = await verifyCalendarEvidence(lectioAccount, uniqueExisting, desired, coveredDates, uncertainDates);
+      reconcilable = await verifyCalendarEvidence(lectioAccount, uniqueExisting, desired, coverage.coveredDates, coverage.uncertainDates);
     } catch (error) {
       if (error instanceof CalendarOwnerMismatch) {
         calendarMissing = true;
@@ -659,6 +666,7 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     await patchState({
       status: "healthy",
       lastSuccessAt: nowIso,
+      lastSyncSkippedMarkers: coverage.skippedClockRows ? true : undefined,
       ...(completeHorizon ? { fullSyncThrough: requiredFullSyncThrough } : {}),
       lastAttemptAt: nowIso,
       lastError: undefined,

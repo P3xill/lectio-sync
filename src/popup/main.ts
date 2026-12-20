@@ -342,6 +342,9 @@ function healthyView(): HTMLElement {
     node("div", { className: "success-mark", text: "✓", attrs: { "aria-hidden": "true" } }),
     node("h1", { text: syncing ? "Synkroniserer…" : "Du er klar." }),
     node("p", { text: personalTimetableLabel(state.lectioAccount) }),
+    !syncing && state.lastSyncSkippedMarkers ? node("p", {
+      text: "Skemaposter med flere tidspunkter og uden aktivitetslink blev sprunget over. Se dem i Lectio."
+    }) : undefined,
     node("div", { className: "bottom-action" }, syncAction),
     settingsButton(),
     transient()

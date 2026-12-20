@@ -11,7 +11,7 @@ import { GoogleCalendarAdapter } from "./google-calendar";
 import { SafariCalendarAdapter } from "./safari-calendar";
 import { reconcileEvents } from "./reconcile";
 import { getState, patchState } from "./storage";
-import { acquireCalendarMaintenance, enrichActivityDetails, fetchScheduleWeek, uniqueLectioEvents, verifyCalendarEvidence } from "./sync-engine";
+import { acquireCalendarMaintenance, enrichActivityDetails, fetchScheduleWeek, scheduleCoverage, uniqueLectioEvents, verifyCalendarEvidence } from "./sync-engine";
 import type { ExtensionState, ReconciliationOperation, RepairPreview, SyncSummary } from "./types";
 
 const MAX_REPAIR_EVENTS = 2_000;
@@ -35,9 +35,8 @@ async function readRepair() {
   const offsets = Array.from({ length: LOOKBACK_WEEKS + state.settings.horizonWeeks + 1 }, (_, index) => index - LOOKBACK_WEEKS);
   const window = { timeMin: copenhagenDayStart(addWeeks(base, -LOOKBACK_WEEKS)), timeMax: copenhagenDayStart(addWeeks(base, state.settings.horizonWeeks + 1)) };
   const fetchPage = createLectioPageFetcher();
-  const coveredDates = new Set<string>();
-  const uncertainDates = new Set<string>();
-  const weeks = await mapConcurrent(offsets, 4, offset => fetchScheduleWeek(account, addWeeks(base, offset), fetchPage, coveredDates, uncertainDates));
+  const coverage = scheduleCoverage();
+  const weeks = await mapConcurrent(offsets, 4, offset => fetchScheduleWeek(account, addWeeks(base, offset), fetchPage, coverage));
   const sources = uniqueLectioEvents(weeks.flat());
   if (sources.length > MAX_REPAIR_EVENTS) throw new Error("Too many modules to repair safely in one review.");
   const enriched = state.settings.includeTitle || state.settings.includeDescription
@@ -47,7 +46,7 @@ async function readRepair() {
   const existing = await adapter().listManaged(state.googleCalendarId!, window);
   if (existing.length > MAX_REPAIR_EVENTS) throw new Error("Too many calendar events to repair safely in one review.");
   // Events missing from an incomplete week are neither proposed nor changed.
-  const reconcilable = await verifyCalendarEvidence(account, existing, desired, coveredDates, uncertainDates);
+  const reconcilable = await verifyCalendarEvidence(account, existing, desired, coverage.coveredDates, coverage.uncertainDates);
   // Explicit repair reviews can remove confirmed obsolete managed events now;
   // scheduled synchronization retains its two-observation safeguard.
   const confirmedMissing = Object.fromEntries(reconcilable.map(event => [event.sourceId, { fingerprint: event.fingerprint ?? "unknown", missingStreak: 1, lastSeenAt: new Date().toISOString() }]));
@@ -65,10 +64,15 @@ async function readRepair() {
       ...(previous ? { previousTitle: previous.content?.summary ?? "Untitled managed module", previousStart: calendarWallTime(previous.content?.start) ?? "Unknown time" } : {})
     });
   }
+  // A marker can disappear without changing any imported event, making a
+  // previously protected deletion possible. Bind the review to eligibility too.
   const digest = await fingerprint({ key, settings: state.settings, window,
+    reconcilableIds: reconcilable.map(event => event.id).sort(),
     desired: [...desired].sort((a,b) => a.sourceId.localeCompare(b.sourceId)),
     existing: [...existing].sort((a,b) => a.id.localeCompare(b.id)) });
-  return { state, key, digest, window, reconciliation, changes, covered: new Set([...calendar.map(event => event.sourceId), ...reconcilable.map(event => event.sourceId)]) };
+  const covered = new Set([...calendar.map(event => event.sourceId), ...reconcilable.map(event => event.sourceId)]);
+  const protectedIds = existing.map(event => event.sourceId).filter(id => !covered.has(id));
+  return { state, key, digest, window, reconciliation, changes, skippedMarkers: coverage.skippedClockRows, covered, protectedIds };
 }
 
 async function performRepairPreview(): Promise<RepairPreview> {
@@ -115,7 +119,15 @@ async function performRepairApply(token: string): Promise<SyncSummary> {
     const snapshots = { ...current.sourceSnapshots };
     for (const sourceId of read.covered) delete snapshots[sourceId];
     Object.assign(snapshots, read.reconciliation.nextSnapshots);
-    await patchState({ sourceSnapshots: snapshots, status: "healthy", lastError: undefined, lastSuccessAt: new Date().toISOString(), fullSyncThrough: undefined }, current => {
+    // As in normal sync, an incomplete read breaks consecutive absences.
+    for (const id of read.protectedIds) {
+      const snapshot = snapshots[id];
+      if (snapshot?.missingStreak) snapshots[id] = { ...snapshot, missingStreak: 0 };
+    }
+    await patchState({
+      sourceSnapshots: snapshots, status: "healthy", lastError: undefined, lastSuccessAt: new Date().toISOString(),
+      lastSyncSkippedMarkers: read.skippedMarkers ? true : undefined, fullSyncThrough: undefined
+    }, current => {
       if (binding(current) !== read.key || JSON.stringify(current.settings) !== JSON.stringify(read.state.settings)) throw new Error("The timetable or settings changed during repair.");
     });
     return summary;

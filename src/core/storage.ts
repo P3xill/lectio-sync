@@ -232,6 +232,7 @@ function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceS
     ...(googleCalendarId && googleCalendarName ? { googleCalendarName } : {}),
     ...(lastAttemptAt ? { lastAttemptAt } : {}),
     ...(lastSuccessAt ? { lastSuccessAt } : {}),
+    ...(lastSuccessAt && stored.lastSyncSkippedMarkers === true ? { lastSyncSkippedMarkers: true } : {}),
     ...(fullSyncThrough ? { fullSyncThrough } : {}),
     ...(nextSyncAt ? { nextSyncAt } : {}),
     ...(lastError ? { lastError } : {})
