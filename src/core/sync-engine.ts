@@ -320,7 +320,7 @@ function eventWeeks(span: { start: string; end?: string }): string[] {
  */
 export async function verifyCalendarEvidence(
   account: LectioTimetableOwner, existing: ManagedCalendarEvent[], desired: CalendarEventInput[], dates: Set<string>,
-  uncertainDates: Set<string> = new Set()
+  uncertainDates: Set<string> = new Set(), shown: ReadonlySet<string> = new Set()
 ): Promise<ManagedCalendarEvent[]> {
   const present = new Set(desired.map(event => event.sourceId));
   if (__TARGET_BROWSER__ !== "safari") await verifyGoogleOwner(account, existing);
@@ -332,6 +332,9 @@ export async function verifyCalendarEvidence(
   const untouched = new Set<ManagedCalendarEvent>();
   for (const event of existing) {
     if (event.status === "cancelled" || present.has(event.sourceId)) continue;
+    // Lectio showed this module but it is not wanted (cancelled in "remove"
+    // mode). That is positive evidence, not an absence on an uncertain day.
+    if (shown.has(event.sourceId)) continue;
     const span = eventSpan(event.content);
     const overlapped = !span ? [] : span.end
       ? readDays.filter(day => span.start < `${day}T24:00:00` && span.end! > `${day}T00:00:00`)
@@ -612,7 +615,8 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     const uniqueExisting = [...new Map(existing.map((event) => [event.id, event])).values()];
     let reconcilable: ManagedCalendarEvent[];
     try {
-      reconcilable = await verifyCalendarEvidence(lectioAccount, uniqueExisting, desired, coverage.coveredDates, coverage.uncertainDates);
+      reconcilable = await verifyCalendarEvidence(lectioAccount, uniqueExisting, desired, coverage.coveredDates, coverage.uncertainDates,
+        new Set(calendarSource.map(event => event.sourceId)));
     } catch (error) {
       if (error instanceof CalendarOwnerMismatch) {
         calendarMissing = true;
@@ -635,9 +639,8 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
         ...desired.map(event => event.sourceId),
         ...uniqueExisting.filter(event => !reconcilable.includes(event)).map(event => event.sourceId)
       ];
-      const current = await getState();
-      await patchState({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, new Set(observed)) },
-        latest => assertCurrentSyncState(latest, identity, false));
+      await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, new Set(observed)) }),
+        current => assertCurrentSyncState(current, identity, false));
       return performSync(true);
     }
     if (reconciliation.operations.length > MAX_EVENTS_PER_SYNC) {
@@ -674,11 +677,16 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       const snapshot = nextSnapshots[event.sourceId];
       if (!reconciled.has(event) && snapshot?.missingStreak) nextSnapshots[event.sourceId] = { ...snapshot, missingStreak: 0 };
     }
+    const wanted = new Set(desired.map(event => event.sourceId));
     for (const event of calendarSource) {
       const snapshot = nextSnapshots[event.sourceId];
+      // A module that is shown but not wanted (cancelled in "remove" mode)
+      // keeps its absence count when its calendar entry lies in a week this
+      // sync did not list, so a rotating sync cannot keep restarting it.
+      const kept = wanted.has(event.sourceId) ? 0 : state.sourceSnapshots[event.sourceId]?.missingStreak ?? 0;
       nextSnapshots[event.sourceId] = {
         fingerprint: event.fingerprint,
-        missingStreak: snapshot?.missingStreak ?? 0,
+        missingStreak: snapshot?.missingStreak ?? kept,
         lastSeenAt: nowIso,
         lectioStatus: event.lectioStatus
       };

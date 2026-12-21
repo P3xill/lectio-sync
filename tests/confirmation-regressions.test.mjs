@@ -517,6 +517,44 @@ test('With "remove cancelled", a rotating sync removes a cancelled module and do
   assert.deepEqual(reads.slice(-2), [4, 4], `reads per run: ${reads}`);
 });
 
+test('With "remove cancelled", a module Lectio shows as cancelled is removed even in a week with an ambiguous row', async () => {
+  let cancelled = false;
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      return timetable({ week, rowEntries: week === '402026' ? rowEntry('Mødetid 08:15 – 14:30') : '', cells: week === '402026'
+        ? { '2026-09-30': lesson(123, '2026-09-30', '08:00', '09:00', cancelled ? 'Aflyst!&#10;Biology' : 'Biology') } : {} });
+    }
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  cancelled = true;
+  await h.api.runSync(true);
+  await h.api.runSync(true);
+  assert.ok(!h.remote.some(e => e.extendedProperties.private.sourceId === 'absid:123'));
+});
+
+test('With "remove cancelled", a module moved to another week and cancelled is removed by rotating syncs', async () => {
+  let moved = false;
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      if (!moved && week === '442026') return timetable({ week, cells: { '2026-10-28': lesson(500, '2026-10-28') } });
+      if (moved && week === '402026') return timetable({ week, cells: { '2026-09-30': lesson(500, '2026-09-30', '08:00', '09:00', 'Aflyst!&#10;Biology') } });
+      return timetable({ week });
+    }
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  moved = true;
+  const streaks = [];
+  for (let run = 0; run < 6 && h.remote.some(e => e.extendedProperties.private.sourceId === 'absid:500'); run += 1) {
+    await h.api.runSync(false);
+    streaks.push(h.data[STATE_KEY].sourceSnapshots['absid:500']?.missingStreak);
+  }
+  assert.ok(!h.remote.some(e => e.extendedProperties.private.sourceId === 'absid:500'), `streaks: ${streaks}`);
+});
+
 test('More than 30 different unlinked multi-clock rows in one week stop the read; repeated rows count once', () => {
   const rows = count => Array.from({ length: count }, (_, i) => rowEntry(`Note ${i}&#10;08:15 – 14:30`)).join('');
   assert.equal(parse({ rowEntries: rows(30) }).untrackedMarkers, 30);
@@ -525,6 +563,9 @@ test('More than 30 different unlinked multi-clock rows in one week stop the read
   assert.equal(parse({ rowEntries: repeated + rows(28) }).untrackedMarkers, 42);
   assert.throws(() => parse({ rowEntries: rows(31) }),
     error => error.code === 'UNEXPECTED_PAGE' && /LS-ENTRY ROW\.BRICK\.NO-LINK\.TT\.CLOCKS\.TOO-MANY ×31/.test(error.message));
+  // Different visible entries that share one tooltip still count separately.
+  const shared = Array.from({ length: 31 }, (_, i) => `<a class="s2skemabrik" data-tooltip="08:00 – 09:00">Modul ${i}</a>`).join('');
+  assert.throws(() => parse({ rowEntries: shared }), /TOO-MANY ×31/);
 });
 
 function reReadServer(week42) {

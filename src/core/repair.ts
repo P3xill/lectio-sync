@@ -46,7 +46,8 @@ async function readRepair() {
   const existing = await adapter().listManaged(state.googleCalendarId!, window);
   if (existing.length > MAX_REPAIR_EVENTS) throw new Error("Too many calendar events to repair safely in one review.");
   // Events missing from an incomplete week are neither proposed nor changed.
-  const reconcilable = await verifyCalendarEvidence(account, existing, desired, coverage.coveredDates, coverage.uncertainDates);
+  const reconcilable = await verifyCalendarEvidence(account, existing, desired, coverage.coveredDates, coverage.uncertainDates,
+    new Set(calendar.map(event => event.sourceId)));
   // Explicit repair reviews can remove confirmed obsolete managed events now;
   // scheduled synchronization retains its two-observation safeguard.
   const confirmedMissing = Object.fromEntries(reconcilable.map(event => [event.sourceId, { fingerprint: event.fingerprint ?? "unknown", missingStreak: 1, lastSeenAt: new Date().toISOString() }]));

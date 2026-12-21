@@ -377,8 +377,8 @@ const EXPLICIT_RANGE_PATTERN = /\d{1,2}\/\d{1,2}-\d{4}\s+\d{1,2}:\d{2}\s+til\s+/
 /**
  * More different unlinked multi-clock rows than this in one week no longer
  * look like notes. It may be a layout change that moved real lessons out of
- * the dated columns, so the read stops. Identical rows count once: Lectio can
- * repeat a multi-day entry on every day it covers.
+ * the dated columns, so the read stops. Rows with identical tooltip and visible
+ * text count once: Lectio can repeat a multi-day entry on every day it covers.
  */
 const MAX_AMBIGUOUS_CLOCK_ROWS = 30;
 
@@ -717,7 +717,8 @@ export function parseLectioSchedule(
     const result = classifyUndatedEntry(entry, dates);
     if (result.marker) {
       untrackedMarkers += 1;
-      if (result.ambiguous) ambiguousClockRows.add(entryTooltip(entry));
+      // Visible text is part of the key: different entries can share a tooltip.
+      if (result.ambiguous) ambiguousClockRows.add(`${entryTooltip(entry)}\n${cleanText(textContent(entry))}`);
       for (const day of result.days) uncertainDates.add(day);
     } else problems.push(result.layout);
   }

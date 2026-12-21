@@ -285,9 +285,14 @@ export async function setState(state: ExtensionState): Promise<void> {
   await withStateQueue(() => browser.storage.local.set({ [STATE_KEY]: sanitizeState(state) }));
 }
 
-export function patchState(patch: Partial<ExtensionState>, beforeWrite?: (current: ExtensionState) => void): Promise<ExtensionState> {
+/** `patch` may be computed from the current state inside the state queue. */
+export function patchState(
+  update: Partial<ExtensionState> | ((current: ExtensionState) => Partial<ExtensionState>),
+  beforeWrite?: (current: ExtensionState) => void
+): Promise<ExtensionState> {
   return withStateQueue(async () => {
     const current = await readState(true);
+    const patch = typeof update === "function" ? update(current) : update;
     const next: ExtensionState = {
       ...current,
       ...patch,
