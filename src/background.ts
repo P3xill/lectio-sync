@@ -400,12 +400,12 @@ async function connectLectioAccount(
 
 function lectioAccountHistoryReset(): Pick<
   ExtensionState,
-  "lastAttemptAt" | "lastSuccessAt" | "lastSyncSkippedMarkers" | "fullSyncThrough" | "nextSyncAt" | "lastError" | "rotationCursor" | "sourceSnapshots"
+  "lastAttemptAt" | "lastSuccessAt" | "skippedClockWeeks" | "fullSyncThrough" | "nextSyncAt" | "lastError" | "rotationCursor" | "sourceSnapshots"
 > {
   return {
     lastAttemptAt: undefined,
     lastSuccessAt: undefined,
-    lastSyncSkippedMarkers: undefined,
+    skippedClockWeeks: undefined,
     fullSyncThrough: undefined,
     nextSyncAt: undefined,
     lastError: undefined,

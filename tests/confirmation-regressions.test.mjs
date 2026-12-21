@@ -194,10 +194,6 @@ const mustReject = {
   'ROW.BRICK.NO-LINK.TT.DATES': rowEntry('Juleferie&#10;1/10-2026 til 2/10-2026'),
   'ROW.BRICK.LINK-ID.TT.DATE': rowEntry('Biology&#10;1/10-2026', ' href="/lectio/148/aktivitet/aktivitetforside2.aspx?absid=55"'),
   'ROW.BRICK.NO-LINK.TT.NONE': rowEntry('Nytår'),
-  'ROW.BRICK.NO-LINK.TT.CLOCKS.BAD-DATE': rowEntry('31/9-2026 10:00 12:00'),
-  'ROW.BRICK.NO-LINK.TT.CLOCKS.OUTSIDE-WEEK': rowEntry('14/10-2026 10:00 12:00'),
-  'ROW.BRICK.NO-LINK.TT.CLOCKS.BAD-CLOCK': rowEntry('10:00 – 25:00'),
-  'ROW.BRICK.NO-LINK.TT.CLOCKS.BAD-MINUTE': rowEntry('1/10-2026 10:00 11:00 12:60'),
   'ROW.BRICK.LINK-ID.TT.CLOCKS': rowEntry('10:00 – 12:00', ' href="/lectio/148/SkemaNy.aspx?absid=55"'),
   'ROW.BRICK.LINK-NOID.TT.CLOCKS': rowEntry('10:00 – 12:00', ' href=""'),
   'ROW.BRICK.ID-ATTR.TT.CLOCKS': rowEntry('10:00 – 12:00', ' data-absid="55"'),
@@ -225,6 +221,11 @@ for (const [label, cell] of Object.entries({
     assert.throws(() => parse({ cells: { '2026-09-30': cell } }), error => error.code === 'UNEXPECTED_PAGE' && /LS-ENTRY CELL\./.test(error.message));
   });
 }
+
+const skippedWeeks = async h => {
+  const weeks = (await h.api.getState()).skippedClockWeeks;
+  return weeks && Array.from(weeks);
+};
 
 async function multiWeekServer({ marker = rowEntry('Fællesarrangement&#10;14/10-2026 10:00'), ...options } = {}) {
   const h = await verifiedServer(core, {
@@ -257,7 +258,7 @@ test('A DATE-CLOCK entry in a later week does not stop multi-week sync, and prot
   const first = await h.api.runSync(true);
   assert.equal(first.inserted, 2);
   assert.equal(first.deleted, 0);
-  assert.equal((await h.api.getState()).lastSyncSkippedMarkers, undefined, 'ordinary markers need no warning');
+  assert.equal(await skippedWeeks(h), undefined, 'ordinary markers need no warning');
   const second = await h.api.runSync(true);
   assert.equal(second.inserted, 0);
   assert.equal(second.updated, 0);
@@ -298,12 +299,25 @@ test('A CLOCKS row never creates a guessed event and always protects the entire 
     assert.equal(parsed.untrackedMarkers, 1);
     assert.deepEqual(Array.from(parsed.uncertainDates), days('2026-09-28', 7));
   }
+  // 0.4.4 reported the same code for these. A date or clock in the text of an
+  // unlinked entry is not evidence of anything, so none of them stops the read.
+  for (const tooltip of [
+    'Studietur&#10;Afrejse 25/9-2026 kl. 08:00, hjemkomst 2/10 kl. 16:00', // started the week before
+    'Projektuge&#10;Mødetid 08:15, slut 14:30&#10;Aflevering 5/10-2026', // date of the next week
+    '14/10-2026 10:00 12:00', '31/9-2026 10:00 12:00', // a later or impossible date
+    '10:00 – 25:00', '1/10-2026 10:00 11:00 12:60', 'Idrætsdag&#10;08:00 - 14:00, finale 3:75' // clock-like numbers
+  ]) {
+    const parsed = parse({ rowEntries: rowEntry(tooltip) });
+    assert.deepEqual([parsed.events.length, parsed.untrackedMarkers, parsed.skippedClockRows], [0, 1, true], tooltip);
+    assert.deepEqual(Array.from(parsed.uncertainDates), days('2026-09-28', 7), tooltip);
+  }
   const clockOnly = parse({ week: '532026', rowEntries: rowEntry('10:00 til 12:00') });
   assert.equal(clockOnly.events.length, 0);
   assert.deepEqual(Array.from(clockOnly.uncertainDates), days('2026-12-28', 7));
 });
 
-for (const tooltip of ['14/10-2026 kl. 10:00–12:00', '14/10-2026 22:00 02:00', '10:00 til 12:00']) {
+for (const tooltip of ['14/10-2026 kl. 10:00–12:00', '14/10-2026 22:00 02:00', '10:00 til 12:00',
+  'Studietur&#10;Afrejse 9/10-2026 kl. 08:00, hjemkomst 16/10 kl. 16:00', '31/9-2026 10:00 12:00', '08:00 - 14:00, finale 3:75']) {
   test(`CLOCKS (${tooltip}): sync resumes, skips the marker and protects missing modules in sync and repair`, async () => {
     const h = await multiWeekServer({ marker: rowEntry(tooltip), state: {
       status: 'safe_error', settings: { horizonWeeks: 4 },
@@ -319,7 +333,7 @@ for (const tooltip of ['14/10-2026 kl. 10:00–12:00', '14/10-2026 22:00 02:00',
     assert.equal(first.deleted, 0);
     assert.equal(h.data[STATE_KEY].status, 'healthy');
     assert.equal(h.data[STATE_KEY].lastError, undefined);
-    assert.equal((await h.api.getState()).lastSyncSkippedMarkers, true);
+    assert.deepEqual(await skippedWeeks(h), ['2026-10-12']);
     assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:777'].missingStreak, 0);
     assert.equal((await h.api.runSync(true)).deleted, 1);
     const third = await h.api.runSync(true);
@@ -376,11 +390,11 @@ test('Applying a reviewed repair keeps CLOCKS-protected events and restarts the 
   const preview = await h.api.previewCalendarRepair();
   const result = await h.api.applyCalendarRepair(preview.token);
   assert.equal(result.deleted, 1, 'only the separate empty week is eligible');
-  assert.equal((await h.api.getState()).lastSyncSkippedMarkers, true);
+  assert.deepEqual(await skippedWeeks(h), ['2026-10-12']);
   const previous = h.schedule;
   h.schedule = url => previous(url).replace(marker, '');
   assert.equal((await h.api.runSync(true)).deleted, 0, 'first complete read after repair');
-  assert.equal((await h.api.getState()).lastSyncSkippedMarkers, undefined);
+  assert.equal(await skippedWeeks(h), undefined);
   assert.equal((await h.api.runSync(true)).deleted, 2, 'two new complete reads are needed');
 });
 
@@ -392,8 +406,83 @@ test('Repair cannot delete a protected event if the CLOCKS row disappears after 
   await assert.rejects(h.api.applyCalendarRepair(preview.token), /changed since review/);
   assert.equal(h.writes().length, 0);
   await h.api.runSync(true);
-  assert.equal((await h.api.getState()).lastSyncSkippedMarkers, undefined);
+  assert.equal(await skippedWeeks(h), undefined);
   assert.ok(h.remote.some(event => event.extendedProperties.private.sourceId === 'absid:777'));
+});
+
+// Rotating syncs read weeks 0-2 and one later week. The notice must name the
+// weeks with a skipped row and survive syncs that do not read them.
+async function rotatingServer({ markerWeek = '442026', state = {} } = {}) {
+  const marker = rowEntry('Mødetid 08:15 – 14:30');
+  const current = { markerWeek };
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4 }, ...state },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      return timetable({ week, rowEntries: week === current.markerWeek ? marker : '' });
+    }
+  });
+  return Object.defineProperty(h, 'markerWeek', { set: value => { current.markerWeek = value; } });
+}
+const readWeeks = h => new Set(h.requests.map(r => r.url).filter(url => url.includes('SkemaNy.aspx?week='))
+  .map(url => new URL(url).searchParams.get('week')));
+
+test('A rotating sync keeps the notice for an unread week and clears it only when the week is read again', async () => {
+  const h = await rotatingServer();
+  await h.api.runSync(true);
+  assert.deepEqual(await skippedWeeks(h), ['2026-10-26']);
+  for (let run = 0; run < 3; run += 1) {
+    await h.api.runSync(false);
+    assert.deepEqual(await skippedWeeks(h), ['2026-10-26'], `rotating run ${run}`);
+  }
+  h.markerWeek = undefined;
+  h.requests.length = 0;
+  await h.api.runSync(false);
+  await h.api.runSync(false);
+  assert.ok(readWeeks(h).has('442026'), 'rotation reaches week 44 within two runs');
+  assert.equal(await skippedWeeks(h), undefined);
+});
+
+test('The 0.4.5 flag without weeks triggers one complete read to find them', async () => {
+  const synced = { lastSuccessAt: '2026-09-29T08:00:00.000Z', fullSyncThrough: '2026-11-02T00:00:00.000Z', rotationCursor: 0 };
+  const control = await rotatingServer({ state: synced });
+  await control.api.runSync(false);
+  assert.ok(!readWeeks(control).has('442026'), 'an ordinary rotating run would not read week 44');
+  const h = await rotatingServer({ state: { ...synced, lastSyncSkippedMarkers: true } });
+  await h.api.runSync(false);
+  assert.ok(readWeeks(h).has('442026'));
+  assert.deepEqual(await skippedWeeks(h), ['2026-10-26']);
+  assert.equal(h.data[STATE_KEY].lastSyncSkippedMarkers, undefined);
+  assert.ok(h.data[STATE_KEY].fullSyncThrough);
+});
+
+test('A calendar repair reports skipped rows only for synchronized weeks', async () => {
+  for (const [markerWeek, expected] of [['382026', undefined], ['432026', ['2026-10-19']]]) {
+    const h = await rotatingServer({ markerWeek, state: { skippedClockWeeks: ['2026-10-26'] } });
+    await h.api.runSync(true);
+    const preview = await h.api.previewCalendarRepair();
+    await h.api.applyCalendarRepair(preview.token);
+    assert.deepEqual(await skippedWeeks(h), expected, markerWeek);
+  }
+});
+
+test('Skipped clock weeks are bounded to the synchronized range and named by ISO week', async () => {
+  const { nextSkippedClockWeeks, skippedClockWeeksNotice } = (await verifiedServer(core)).api;
+  assert.deepEqual(Array.from(nextSkippedClockWeeks(['2026-09-21', '2026-10-05', '2026-10-26'], ['2026-10-05'], ['2026-10-12'], '2026-09-28', '2026-10-26')),
+    ['2026-10-12'], 'past, re-read and beyond-horizon weeks are dropped');
+  assert.equal(nextSkippedClockWeeks(undefined, [], [], '2026-09-28', '2026-11-02'), undefined);
+  assert.equal(skippedClockWeeksNotice(undefined), undefined);
+  assert.equal(skippedClockWeeksNotice(['2027-01-04', '2026-12-28']),
+    'Skemaposter med flere tidspunkter og uden aktivitetslink blev sprunget over i uge 53 og 1. Se dem i Lectio.');
+  assert.match(skippedClockWeeksNotice(['2026-10-12', '2026-10-19', '2026-10-26']), /i uge 42, 43 og 44\./);
+});
+
+test('Stored skipped clock weeks are validated', async () => {
+  const h = await verifiedServer(core, { state: { lastSuccessAt: '2026-09-29T08:00:00.000Z',
+    skippedClockWeeks: ['2026-10-12', '2026-10-13', '2026-02-30', 'x', 42, '2026-10-12', '2026-10-05'] } });
+  assert.deepEqual(await skippedWeeks(h), ['2026-10-05', '2026-10-12']);
+  const fresh = await verifiedServer(core, { state: { skippedClockWeeks: ['2026-10-12'] } });
+  assert.equal(await skippedWeeks(fresh), undefined, 'never shown before a successful sync');
 });
 
 test('An unreadable entry stops sync with an anonymous layout code and no calendar access', async () => {

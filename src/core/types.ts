@@ -43,7 +43,8 @@ export interface ExtensionState {
   status: SyncStatus;
   lastAttemptAt?: string;
   lastSuccessAt?: string;
-  lastSyncSkippedMarkers?: true;
+  /** Mondays (YYYY-MM-DD) of synchronized weeks whose latest read skipped a multi-clock row. */
+  skippedClockWeeks?: string[];
   fullSyncThrough?: string;
   nextSyncAt?: string;
   lastError?: SafeError;

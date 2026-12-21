@@ -1,7 +1,7 @@
 import { hasVerifiedLectioBinding, isPersonalTimetableUrl, lectioIdentityKey } from "./account";
 import type { LectioTimetableOwner } from "./types";
 import browser from "webextension-polyfill";
-import { addWeeks, copenhagenDayStart, getFetchWeekOffsets, getIsoWeek, lectioWeekValue } from "./date";
+import { addWeeks, copenhagenDayStart, getFetchWeekOffsets, getIsoWeek, isoWeekKey, lectioWeekValue, nextSkippedClockWeeks } from "./date";
 import { mapConcurrent } from "./concurrency";
 import { withBackgroundActivity } from "./background-activity";
 import { fingerprint } from "./crypto";
@@ -238,7 +238,7 @@ async function readScheduleWeek(
 }
 
 export function scheduleCoverage() {
-  return { coveredDates: new Set<string>(), uncertainDates: new Set<string>(), skippedClockRows: false };
+  return { coveredDates: new Set<string>(), uncertainDates: new Set<string>(), skippedClockWeeks: new Set<string>() };
 }
 
 /**
@@ -253,7 +253,7 @@ export async function fetchScheduleWeek(
   const parsed = await readScheduleWeek(account, weekDate, fetchLectioPage, false);
   // Keep marker days even when Lectio hides their columns. A Sunday event
   // can extend into a fully read Monday and must still be protected.
-  if (parsed.skippedClockRows) coverage.skippedClockRows = true;
+  if (parsed.skippedClockRows) coverage.skippedClockWeeks.add(isoWeekKey(weekDate));
   for (const date of parsed.uncertainDates) coverage.uncertainDates.add(date);
   for (const date of parsed.dates) {
     if (!parsed.uncertainDates.includes(date)) coverage.coveredDates.add(date);
@@ -666,7 +666,11 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     await patchState({
       status: "healthy",
       lastSuccessAt: nowIso,
-      lastSyncSkippedMarkers: coverage.skippedClockRows ? true : undefined,
+      // Rotating syncs read only some weeks; keep the notice for the others.
+      skippedClockWeeks: nextSkippedClockWeeks(
+        state.skippedClockWeeks, offsets.map(offset => isoWeekKey(addWeeks(baseMonday, offset))), coverage.skippedClockWeeks,
+        isoWeekKey(baseMonday), isoWeekKey(new Date(requiredFullSyncThrough))
+      ),
       ...(completeHorizon ? { fullSyncThrough: requiredFullSyncThrough } : {}),
       lastAttemptAt: nowIso,
       lastError: undefined,

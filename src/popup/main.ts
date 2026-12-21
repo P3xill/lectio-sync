@@ -1,6 +1,6 @@
 import { hasVerifiedLectioBinding, personalTimetableLabel } from "../core/account";
 import type browser from "webextension-polyfill";
-import { formatDisplayDateTime } from "../core/date";
+import { formatDisplayDateTime, skippedClockWeeksNotice } from "../core/date";
 import { CALENDAR_COLOR_OPTIONS, MAX_CHECK_INTERVAL_MINUTES, MIN_CHECK_INTERVAL_MINUTES } from "../core/settings";
 import { DEFAULT_STATE, type ExtensionState, type RuntimeMessage, type RuntimeResponse, type LectioCandidate, type RepairPreview, type SyncSummary } from "../core/types";
 import "./styles.css";
@@ -336,15 +336,14 @@ function connectionView(ready: boolean): HTMLElement {
 function healthyView(): HTMLElement {
   if (state.status === "ready" || !state.lastSuccessAt) return connectionView(true);
   const syncing = state.status === "syncing" || busy;
+  const skippedNotice = skippedClockWeeksNotice(state.skippedClockWeeks);
   const syncAction = actionButton(syncing ? "Synkroniserer…" : "Synkroniser nu", "primary", syncCalendar);
   syncAction.disabled = syncing;
   return node("div", { className: "popup-shell" }, header(), node("main", { className: "content success-content" },
     node("div", { className: "success-mark", text: "✓", attrs: { "aria-hidden": "true" } }),
     node("h1", { text: syncing ? "Synkroniserer…" : "Du er klar." }),
     node("p", { text: personalTimetableLabel(state.lectioAccount) }),
-    !syncing && state.lastSyncSkippedMarkers ? node("p", {
-      text: "Skemaposter med flere tidspunkter og uden aktivitetslink blev sprunget over. Se dem i Lectio."
-    }) : undefined,
+    !syncing && skippedNotice ? node("p", { text: skippedNotice }) : undefined,
     node("div", { className: "bottom-action" }, syncAction),
     settingsButton(),
     transient()

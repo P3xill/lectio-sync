@@ -3,7 +3,7 @@ import { withBackgroundActivity } from "./background-activity";
 import { hasVerifiedLectioBinding, lectioIdentityKey, personalTimetableLabel } from "./account";
 import { toCalendarEvent } from "./calendar-event";
 import { calendarWallTime } from "./calendar-content";
-import { addWeeks, copenhagenDayStart, getIsoWeek } from "./date";
+import { addWeeks, copenhagenDayStart, getIsoWeek, isoWeekKey, nextSkippedClockWeeks } from "./date";
 import { fingerprint } from "./crypto";
 import { mapConcurrent } from "./concurrency";
 import { createLectioPageFetcher } from "./lectio-session";
@@ -72,7 +72,11 @@ async function readRepair() {
     existing: [...existing].sort((a,b) => a.id.localeCompare(b.id)) });
   const covered = new Set([...calendar.map(event => event.sourceId), ...reconcilable.map(event => event.sourceId)]);
   const protectedIds = existing.map(event => event.sourceId).filter(id => !covered.has(id));
-  return { state, key, digest, window, reconciliation, changes, skippedMarkers: coverage.skippedClockRows, covered, protectedIds };
+  // The review reads every synchronized week, so the notice is recomputed for all of
+  // them. Earlier lookback weeks are no longer synchronized and are not reported.
+  const skippedClockWeeks = nextSkippedClockWeeks(undefined, [], coverage.skippedClockWeeks,
+    isoWeekKey(base), isoWeekKey(addWeeks(base, state.settings.horizonWeeks + 1)));
+  return { state, key, digest, window, reconciliation, changes, skippedClockWeeks, covered, protectedIds };
 }
 
 async function performRepairPreview(): Promise<RepairPreview> {
@@ -126,7 +130,7 @@ async function performRepairApply(token: string): Promise<SyncSummary> {
     }
     await patchState({
       sourceSnapshots: snapshots, status: "healthy", lastError: undefined, lastSuccessAt: new Date().toISOString(),
-      lastSyncSkippedMarkers: read.skippedMarkers ? true : undefined, fullSyncThrough: undefined
+      skippedClockWeeks: read.skippedClockWeeks, fullSyncThrough: undefined
     }, current => {
       if (binding(current) !== read.key || JSON.stringify(current.settings) !== JSON.stringify(read.state.settings)) throw new Error("The timetable or settings changed during repair.");
     });

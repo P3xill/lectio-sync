@@ -1,5 +1,6 @@
 import { lectioIdentity, sanitizeLectioDisplayName } from "./account";
 import browser from "webextension-polyfill";
+import { MAX_SKIPPED_CLOCK_WEEKS } from "./date";
 import { sanitizeCalendarColor, sanitizeIntervalMinutes } from "./settings";
 import {
   DEFAULT_STATE,
@@ -202,6 +203,19 @@ function sanitizeSnapshots(value: unknown): Record<string, SourceSnapshotState> 
   return Object.fromEntries(entries.slice(0, MAX_STORED_SNAPSHOTS));
 }
 
+function isMondayKey(week: string): boolean {
+  const date = new Date(`${week}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === week && date.getUTCDay() === 1;
+}
+
+function sanitizeWeekKeys(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const weeks = [...new Set(value.filter((week): week is string =>
+    typeof week === "string" && /^\d{4}-\d{2}-\d{2}$/.test(week) && isMondayKey(week)))]
+    .sort().slice(0, MAX_SKIPPED_CLOCK_WEEKS);
+  return weeks.length > 0 ? weeks : undefined;
+}
+
 function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceSnapshotState>): ExtensionState {
   const stored = isRecord(value) ? value : {};
   const lastAttemptAt = validTimestamp(stored.lastAttemptAt);
@@ -220,6 +234,7 @@ function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceS
     : DEFAULT_STATE.rotationCursor;
   const lectioAccount = sanitizeLectioAccount(stored.lectioAccount, lastSuccessAt ?? lastAttemptAt);
   const lastError = sanitizeLastError(stored.lastError, lastAttemptAt ?? lastSuccessAt);
+  const skippedClockWeeks = sanitizeWeekKeys(stored.skippedClockWeeks);
 
   return {
     status,
@@ -232,8 +247,10 @@ function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceS
     ...(googleCalendarId && googleCalendarName ? { googleCalendarName } : {}),
     ...(lastAttemptAt ? { lastAttemptAt } : {}),
     ...(lastSuccessAt ? { lastSuccessAt } : {}),
-    ...(lastSuccessAt && stored.lastSyncSkippedMarkers === true ? { lastSyncSkippedMarkers: true } : {}),
-    ...(fullSyncThrough ? { fullSyncThrough } : {}),
+    ...(lastSuccessAt && skippedClockWeeks ? { skippedClockWeeks } : {}),
+    // 0.4.5 stored one flag without its weeks. Read the whole horizon once to
+    // find them instead of letting a rotating sync drop the notice.
+    ...(fullSyncThrough && stored.lastSyncSkippedMarkers !== true ? { fullSyncThrough } : {}),
     ...(nextSyncAt ? { nextSyncAt } : {}),
     ...(lastError ? { lastError } : {})
   };
