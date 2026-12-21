@@ -493,6 +493,30 @@ test('A complete re-read within the same sync keeps the protection of the first 
   assert.equal((await h.api.runSync(true)).deleted, 2, 'removed after a second complete read');
 });
 
+test('With "remove cancelled", a rotating sync removes a cancelled module and does not keep re-reading', async () => {
+  let cancelled = false;
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      return timetable({ week, cells: week === '402026'
+        ? { '2026-09-30': lesson(123, '2026-09-30', '08:00', '09:00', cancelled ? 'Aflyst!&#10;Biology' : 'Biology') } : {} });
+    }
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  cancelled = true;
+  const scheduleReads = () => h.requests.filter(r => r.url.includes('SkemaNy.aspx?week=')).length;
+  const removed = [];
+  const reads = [];
+  for (let run = 0; run < 4; run += 1) {
+    const before = scheduleReads();
+    removed.push((await h.api.runSync(false)).deleted);
+    reads.push(scheduleReads() - before);
+  }
+  assert.ok(!h.remote.some(e => e.extendedProperties.private.sourceId === 'absid:123'), `removed: ${removed}`);
+  assert.deepEqual(reads.slice(-2), [4, 4], `reads per run: ${reads}`);
+});
+
 test('More than 30 different unlinked multi-clock rows in one week stop the read; repeated rows count once', () => {
   const rows = count => Array.from({ length: count }, (_, i) => rowEntry(`Note ${i}&#10;08:15 – 14:30`)).join('');
   assert.equal(parse({ rowEntries: rows(30) }).untrackedMarkers, 30);

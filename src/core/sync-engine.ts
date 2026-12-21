@@ -629,8 +629,10 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       // modules it left untouched restart their absence count. A row or module
       // that disappears between the two reads, or a failed re-read, can then
       // not shorten the two complete observations required for deletion.
+      // Only modules that stay in the calendar count as seen: a cancelled
+      // module in "remove" mode is due for deletion, not protection.
       const observed = [
-        ...calendarSource.map(event => event.sourceId),
+        ...desired.map(event => event.sourceId),
         ...uniqueExisting.filter(event => !reconcilable.includes(event)).map(event => event.sourceId)
       ];
       const current = await getState();
