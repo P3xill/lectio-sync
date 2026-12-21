@@ -534,15 +534,8 @@ export async function updateCalendarColor(calendarId: string, calendarColor: str
   await calendarAdapter().setColor(calendarId, calendarColor);
 }
 
-/**
- * `protectedIds` carries modules that an earlier read in the same sync left
- * untouched. Their absence count restarts before the complete re-read, so a
- * marker that disappears between the two reads cannot shorten the required
- * two complete observations.
- */
-async function performSync(fullHorizon = false, protectedIds: ReadonlySet<string> = new Set()): Promise<SyncSummary> {
+async function performSync(fullHorizon = false): Promise<SyncSummary> {
   const state = await getState();
-  const snapshots = restartMissingCounts(state.sourceSnapshots, protectedIds);
   if (!state.lectioAccount) throw makeSafeError("LECTIO_AUTH_REQUIRED", "Connect Lectio first.");
   if (!state.googleCalendarId || state.calendarReconnectRequired) throw makeSafeError("GOOGLE_AUTH_REQUIRED", "Connect Google Calendar first.");
   if (!hasVerifiedLectioBinding(state.lectioAccount)) {
@@ -590,7 +583,7 @@ async function performSync(fullHorizon = false, protectedIds: ReadonlySet<string
       toCalendarEvent(event, lectioAccount, state.settings)
     );
     const newlyCancelled = calendarSource.filter((event) =>
-      isNewCancellation(event, snapshots[event.sourceId], Boolean(state.lastSuccessAt))
+      isNewCancellation(event, state.sourceSnapshots[event.sourceId], Boolean(state.lastSuccessAt))
     );
     const desired = state.settings.cancellationMode === "remove"
       ? calendarSource.filter((event) => event.lectioStatus !== "cancelled")
@@ -628,13 +621,22 @@ async function performSync(fullHorizon = false, protectedIds: ReadonlySet<string
       throw error;
     }
     const nowIso = new Date().toISOString();
-    const reconciliation = reconcileEvents(desired, reconcilable, snapshots, nowIso);
+    const reconciliation = reconcileEvents(desired, reconcilable, state.sourceSnapshots, nowIso);
     // A module may have moved to a week outside the rotating sample.
     // Rebuild the plan from a complete read before issuing any writes.
     if (!completeHorizon && reconciliation.operations.some(operation => operation.kind === "delete")) {
-      await assertSyncIdentity(identity, false);
-      const untouched = uniqueExisting.filter(event => !reconcilable.includes(event)).map(event => event.sourceId);
-      return performSync(true, new Set([...protectedIds, ...untouched]));
+      // Record this read before the complete re-read: modules it saw and
+      // modules it left untouched restart their absence count. A row or module
+      // that disappears between the two reads, or a failed re-read, can then
+      // not shorten the two complete observations required for deletion.
+      const observed = [
+        ...calendarSource.map(event => event.sourceId),
+        ...uniqueExisting.filter(event => !reconcilable.includes(event)).map(event => event.sourceId)
+      ];
+      const current = await getState();
+      await patchState({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, new Set(observed)) },
+        latest => assertCurrentSyncState(latest, identity, false));
+      return performSync(true);
     }
     if (reconciliation.operations.length > MAX_EVENTS_PER_SYNC) {
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Too many calendar changes were required in one synchronization.");
@@ -661,7 +663,7 @@ async function performSync(fullHorizon = false, protectedIds: ReadonlySet<string
       ...calendarSource.map((event) => event.sourceId),
       ...reconcilable.map((event) => event.sourceId)
     ]);
-    const nextSnapshots: Record<string, SourceSnapshotState> = { ...snapshots };
+    const nextSnapshots: Record<string, SourceSnapshotState> = { ...state.sourceSnapshots };
     for (const sourceId of covered) delete nextSnapshots[sourceId];
     Object.assign(nextSnapshots, reconciliation.nextSnapshots);
     // An incomplete read restarts the absence count instead of continuing it.

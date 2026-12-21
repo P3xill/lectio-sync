@@ -493,11 +493,59 @@ test('A complete re-read within the same sync keeps the protection of the first 
   assert.equal((await h.api.runSync(true)).deleted, 2, 'removed after a second complete read');
 });
 
-test('More than ten unlinked multi-clock rows in one week stop the read', () => {
+test('More than 30 different unlinked multi-clock rows in one week stop the read; repeated rows count once', () => {
   const rows = count => Array.from({ length: count }, (_, i) => rowEntry(`Note ${i}&#10;08:15 – 14:30`)).join('');
-  assert.equal(parse({ rowEntries: rows(10) }).untrackedMarkers, 10);
-  assert.throws(() => parse({ rowEntries: rows(11) }),
-    error => error.code === 'UNEXPECTED_PAGE' && /LS-ENTRY ROW\.BRICK\.NO-LINK\.TT\.CLOCKS\.TOO-MANY ×11/.test(error.message));
+  assert.equal(parse({ rowEntries: rows(30) }).untrackedMarkers, 30);
+  // Two multi-day entries repeated on each of seven days, as Lectio repeats them.
+  const repeated = Array.from({ length: 7 }, () => rowEntry('Studietur&#10;08:00 - 16:00') + rowEntry('Mødetid 08:15 – 14:30')).join('');
+  assert.equal(parse({ rowEntries: repeated + rows(28) }).untrackedMarkers, 42);
+  assert.throws(() => parse({ rowEntries: rows(31) }),
+    error => error.code === 'UNEXPECTED_PAGE' && /LS-ENTRY ROW\.BRICK\.NO-LINK\.TT\.CLOCKS\.TOO-MANY ×31/.test(error.message));
+});
+
+function reReadServer(week42) {
+  const reads = {};
+  const old = { fingerprint: 'old', missingStreak: 1, lastSeenAt: '2026-09-01T00:00:00Z' };
+  return multiWeekServer({
+    state: { settings: { horizonWeeks: 4 }, lastSuccessAt: '2026-09-29T08:00:00.000Z', fullSyncThrough: '2026-11-02T00:00:00.000Z',
+      rotationCursor: 0, sourceSnapshots: { 'absid:777': old, 'absid:779': old, 'absid:888': old } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      reads[week] = (reads[week] ?? 0) + 1;
+      if (week === '402026') return timetable({ week, cells: { '2026-09-30': lesson(123, '2026-09-30') } });
+      if (week === '422026') return week42(reads[week]);
+      return timetable({ week });
+    }
+  }).then(h => Object.assign(h, { reads }));
+}
+
+test('A module seen by the rotating read and missing at the complete re-read is not removed early', async () => {
+  const marker = rowEntry('31/9-2026 10:00 12:00');
+  const h = await reReadServer(read => timetable({ week: '422026', rowEntries: read === 1 ? marker : '', cells: {
+    '2026-10-14': lesson(200, '2026-10-14', '08:00', '09:00', 'Chemistry') + (read === 1 ? lesson(777, '2026-10-14', '12:00', '13:00') : '') } }));
+  const result = await h.api.runSync(false);
+  assert.equal(h.reads['422026'], 2);
+  assert.equal(result.deleted, 1, 'only 888');
+  assert.ok(h.remote.some(e => e.extendedProperties.private.sourceId === 'absid:777'));
+  assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:777'].missingStreak, 1);
+});
+
+test('A failed complete re-read keeps the protection recorded by the rotating read', async () => {
+  const marker = rowEntry('31/9-2026 10:00 12:00');
+  const week42 = { rows: read => read === 1 ? marker : null };
+  const h = await reReadServer(read => {
+    const rows = week42.rows(read);
+    return rows === null ? '<html><body>Vedligeholdelse</body></html>'
+      : timetable({ week: '422026', rowEntries: rows, cells: { '2026-10-14': lesson(200, '2026-10-14', '08:00', '09:00', 'Chemistry') } });
+  });
+  await assert.rejects(h.api.runSync(false), { code: 'LECTIO_UNEXPECTED_PAGE' });
+  assert.equal(h.writes().length, 0);
+  assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:777'].missingStreak, 0, 'recorded before the re-read');
+  assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:888'].missingStreak, 1, 'other counts unchanged');
+  week42.rows = () => '';
+  assert.equal((await h.api.runSync(true)).deleted, 1, 'first complete read without the row removes only 888');
+  assert.ok(h.remote.some(e => e.extendedProperties.private.sourceId === 'absid:777'));
+  assert.equal((await h.api.runSync(true)).deleted, 2, 'second complete read removes 777 and 779');
 });
 
 test('Skipped clock weeks are bounded to the synchronized range and named by ISO week', async () => {

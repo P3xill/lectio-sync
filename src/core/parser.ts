@@ -375,11 +375,12 @@ const ACTIVITY_ID_PATTERN = /absid|aftaleid|proeveholdid|aktivitetid/i;
 const EXPLICIT_RANGE_PATTERN = /\d{1,2}\/\d{1,2}-\d{4}\s+\d{1,2}:\d{2}\s+til\s+/i;
 
 /**
- * More unlinked multi-clock rows than this in one week no longer look like a
- * few notes (even one per day, weekends included). It may be a layout change
- * that moved real lessons out of the dated columns, so the read stops.
+ * More different unlinked multi-clock rows than this in one week no longer
+ * look like notes. It may be a layout change that moved real lessons out of
+ * the dated columns, so the read stops. Identical rows count once: Lectio can
+ * repeat a multi-day entry on every day it covers.
  */
-const MAX_AMBIGUOUS_CLOCK_ROWS = 10;
+const MAX_AMBIGUOUS_CLOCK_ROWS = 30;
 
 const TOOLTIP_DATE = /(\d{1,2})\/(\d{1,2})-(\d{4})/g;
 const TOOLTIP_CLOCK = /(?:^|[^\d:])(\d{1,2}):(\d{2})(?![\d:])/g;
@@ -618,7 +619,7 @@ export function parseLectioSchedule(
   const undatedEntries: Element[] = [];
   const problems: string[] = [];
   let untrackedMarkers = 0;
-  let ambiguousClockRows = 0;
+  const ambiguousClockRows = new Set<string>();
   const uncertainDates = new Set<string>();
   let personalForm: Element | undefined;
   let formCount = 0;
@@ -716,15 +717,15 @@ export function parseLectioSchedule(
     const result = classifyUndatedEntry(entry, dates);
     if (result.marker) {
       untrackedMarkers += 1;
-      if (result.ambiguous) ambiguousClockRows += 1;
+      if (result.ambiguous) ambiguousClockRows.add(entryTooltip(entry));
       for (const day of result.days) uncertainDates.add(day);
     } else problems.push(result.layout);
   }
-  if (ambiguousClockRows > MAX_AMBIGUOUS_CLOCK_ROWS) {
-    for (let row = 0; row < ambiguousClockRows; row += 1) problems.push("ROW.BRICK.NO-LINK.TT.CLOCKS.TOO-MANY");
+  if (ambiguousClockRows.size > MAX_AMBIGUOUS_CLOCK_ROWS) {
+    for (let row = 0; row < ambiguousClockRows.size; row += 1) problems.push("ROW.BRICK.NO-LINK.TT.CLOCKS.TOO-MANY");
   }
   if (problems.length > 0) throw layoutError(problems);
-  const skippedClockRows = ambiguousClockRows > 0;
+  const skippedClockRows = ambiguousClockRows.size > 0;
 
   const deduplicated = new Map<string, LectioEvent>();
   for (const event of events) {
