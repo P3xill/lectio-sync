@@ -336,7 +336,7 @@ function connectionView(ready: boolean): HTMLElement {
 function healthyView(): HTMLElement {
   if (state.status === "ready" || !state.lastSuccessAt) return connectionView(true);
   const syncing = state.status === "syncing" || busy;
-  const skippedNotice = skippedClockWeeksNotice(state.skippedClockWeeks);
+  const skippedNotice = skippedClockWeeksNotice(state.skippedClockWeeks, state.settings.horizonWeeks);
   const syncAction = actionButton(syncing ? "Synkroniserer…" : "Synkroniser nu", "primary", syncCalendar);
   syncAction.disabled = syncing;
   return node("div", { className: "popup-shell" }, header(), node("main", { className: "content success-content" },

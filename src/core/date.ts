@@ -63,10 +63,19 @@ export function nextSkippedClockWeeks(
   return result.length > 0 ? result : undefined;
 }
 
-/** Popup text naming the weeks with skipped multi-clock rows. */
-export function skippedClockWeeksNotice(weeks: readonly string[] | undefined): string | undefined {
-  if (!weeks?.length) return undefined;
-  const numbers = [...new Set([...weeks].sort().map(week => String(getIsoWeek(new Date(`${week}T12:00:00Z`)).week)))];
+/**
+ * Popup text naming the weeks with skipped multi-clock rows. Weeks that have
+ * passed or lie beyond the horizon are hidden before the next sync drops them.
+ */
+export function skippedClockWeeksNotice(
+  weeks: readonly string[] | undefined, horizonWeeks: number, now = new Date()
+): string | undefined {
+  const monday = getIsoWeek(now).monday;
+  const from = isoWeekKey(monday);
+  const through = isoWeekKey(addWeeks(monday, horizonWeeks + 1));
+  const current = (weeks ?? []).filter(week => week >= from && week < through);
+  if (current.length === 0) return undefined;
+  const numbers = [...new Set([...current].sort().map(week => String(getIsoWeek(new Date(`${week}T12:00:00Z`)).week)))];
   const list = new Intl.ListFormat("da", { style: "long", type: "conjunction" }).format(numbers);
   return `Skemaposter med flere tidspunkter og uden aktivitetslink blev sprunget over i uge ${list}. Se dem i Lectio.`;
 }

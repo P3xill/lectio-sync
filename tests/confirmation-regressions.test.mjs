@@ -466,15 +466,56 @@ test('A calendar repair reports skipped rows only for synchronized weeks', async
   }
 });
 
+test('A complete re-read within the same sync keeps the protection of the first read', async () => {
+  // Week 42 shows the row only at the first read. The rotating read protects 777
+  // and 779, then a deletion in week 41 switches to a complete read without the row.
+  const reads = {};
+  const marker = rowEntry('31/9-2026 10:00 12:00');
+  const old = { fingerprint: 'old', missingStreak: 1, lastSeenAt: '2026-09-01T00:00:00Z' };
+  const h = await multiWeekServer({
+    state: { settings: { horizonWeeks: 4 }, lastSuccessAt: '2026-09-29T08:00:00.000Z', fullSyncThrough: '2026-11-02T00:00:00.000Z',
+      rotationCursor: 0, sourceSnapshots: { 'absid:777': old, 'absid:779': old, 'absid:888': old } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      reads[week] = (reads[week] ?? 0) + 1;
+      if (week === '402026') return timetable({ week, cells: { '2026-09-30': lesson(123, '2026-09-30') } });
+      if (week === '422026') return timetable({ week, rowEntries: reads[week] === 1 ? marker : '',
+        cells: { '2026-10-14': lesson(200, '2026-10-14', '08:00', '09:00', 'Chemistry') } });
+      return timetable({ week });
+    }
+  });
+  const result = await h.api.runSync(false);
+  assert.equal(reads['422026'], 2, 'week 42 was read twice in one sync');
+  assert.equal(result.deleted, 1, 'only the module missing on two complete reads');
+  const ids = h.remote.map(e => e.extendedProperties.private.sourceId);
+  assert.ok(ids.includes('absid:777') && ids.includes('absid:779') && !ids.includes('absid:888'));
+  assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:777'].missingStreak, 1, 'counting restarted');
+  assert.equal((await h.api.runSync(true)).deleted, 2, 'removed after a second complete read');
+});
+
+test('More than ten unlinked multi-clock rows in one week stop the read', () => {
+  const rows = count => Array.from({ length: count }, (_, i) => rowEntry(`Note ${i}&#10;08:15 – 14:30`)).join('');
+  assert.equal(parse({ rowEntries: rows(10) }).untrackedMarkers, 10);
+  assert.throws(() => parse({ rowEntries: rows(11) }),
+    error => error.code === 'UNEXPECTED_PAGE' && /LS-ENTRY ROW\.BRICK\.NO-LINK\.TT\.CLOCKS\.TOO-MANY ×11/.test(error.message));
+});
+
 test('Skipped clock weeks are bounded to the synchronized range and named by ISO week', async () => {
   const { nextSkippedClockWeeks, skippedClockWeeksNotice } = (await verifiedServer(core)).api;
   assert.deepEqual(Array.from(nextSkippedClockWeeks(['2026-09-21', '2026-10-05', '2026-10-26'], ['2026-10-05'], ['2026-10-12'], '2026-09-28', '2026-10-26')),
     ['2026-10-12'], 'past, re-read and beyond-horizon weeks are dropped');
   assert.equal(nextSkippedClockWeeks(undefined, [], [], '2026-09-28', '2026-11-02'), undefined);
-  assert.equal(skippedClockWeeksNotice(undefined), undefined);
-  assert.equal(skippedClockWeeksNotice(['2027-01-04', '2026-12-28']),
+  const now = new Date('2026-09-30T10:00:00Z');
+  assert.equal(skippedClockWeeksNotice(undefined, 4, now), undefined);
+  assert.equal(skippedClockWeeksNotice(['2027-01-04', '2026-12-28'], 4, new Date('2026-12-21T10:00:00Z')),
     'Skemaposter med flere tidspunkter og uden aktivitetslink blev sprunget over i uge 53 og 1. Se dem i Lectio.');
-  assert.match(skippedClockWeeksNotice(['2026-10-12', '2026-10-19', '2026-10-26']), /i uge 42, 43 og 44\./);
+  assert.match(skippedClockWeeksNotice(['2026-10-12', '2026-10-19', '2026-10-26'], 4, now), /i uge 42, 43 og 44\./);
+  // Before the next sync drops them: a passed week, and a week beyond a shortened horizon.
+  assert.match(skippedClockWeeksNotice(['2026-09-21', '2026-10-12', '2026-10-26'], 2, now), /i uge 42\./);
+  assert.equal(skippedClockWeeksNotice(['2026-09-21'], 4, now), undefined);
+  // Sunday evening and Monday morning in Copenhagen (summer time ends 25/10).
+  assert.match(skippedClockWeeksNotice(['2026-10-19'], 4, new Date('2026-10-25T21:30:00Z')), /i uge 43\./);
+  assert.equal(skippedClockWeeksNotice(['2026-10-19'], 4, new Date('2026-10-25T23:30:00Z')), undefined);
 });
 
 test('Stored skipped clock weeks are validated', async () => {

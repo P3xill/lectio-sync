@@ -237,6 +237,17 @@ async function readScheduleWeek(
   throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned an unexpected page.");
 }
 
+function restartMissingCounts(
+  snapshots: Record<string, SourceSnapshotState>, ids: ReadonlySet<string>
+): Record<string, SourceSnapshotState> {
+  if (ids.size === 0) return snapshots;
+  const next = { ...snapshots };
+  for (const id of ids) {
+    if (next[id]?.missingStreak) next[id] = { ...next[id]!, missingStreak: 0 };
+  }
+  return next;
+}
+
 export function scheduleCoverage() {
   return { coveredDates: new Set<string>(), uncertainDates: new Set<string>(), skippedClockWeeks: new Set<string>() };
 }
@@ -523,8 +534,15 @@ export async function updateCalendarColor(calendarId: string, calendarColor: str
   await calendarAdapter().setColor(calendarId, calendarColor);
 }
 
-async function performSync(fullHorizon = false): Promise<SyncSummary> {
+/**
+ * `protectedIds` carries modules that an earlier read in the same sync left
+ * untouched. Their absence count restarts before the complete re-read, so a
+ * marker that disappears between the two reads cannot shorten the required
+ * two complete observations.
+ */
+async function performSync(fullHorizon = false, protectedIds: ReadonlySet<string> = new Set()): Promise<SyncSummary> {
   const state = await getState();
+  const snapshots = restartMissingCounts(state.sourceSnapshots, protectedIds);
   if (!state.lectioAccount) throw makeSafeError("LECTIO_AUTH_REQUIRED", "Connect Lectio first.");
   if (!state.googleCalendarId || state.calendarReconnectRequired) throw makeSafeError("GOOGLE_AUTH_REQUIRED", "Connect Google Calendar first.");
   if (!hasVerifiedLectioBinding(state.lectioAccount)) {
@@ -572,7 +590,7 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       toCalendarEvent(event, lectioAccount, state.settings)
     );
     const newlyCancelled = calendarSource.filter((event) =>
-      isNewCancellation(event, state.sourceSnapshots[event.sourceId], Boolean(state.lastSuccessAt))
+      isNewCancellation(event, snapshots[event.sourceId], Boolean(state.lastSuccessAt))
     );
     const desired = state.settings.cancellationMode === "remove"
       ? calendarSource.filter((event) => event.lectioStatus !== "cancelled")
@@ -610,12 +628,13 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       throw error;
     }
     const nowIso = new Date().toISOString();
-    const reconciliation = reconcileEvents(desired, reconcilable, state.sourceSnapshots, nowIso);
+    const reconciliation = reconcileEvents(desired, reconcilable, snapshots, nowIso);
     // A module may have moved to a week outside the rotating sample.
     // Rebuild the plan from a complete read before issuing any writes.
     if (!completeHorizon && reconciliation.operations.some(operation => operation.kind === "delete")) {
       await assertSyncIdentity(identity, false);
-      return performSync(true);
+      const untouched = uniqueExisting.filter(event => !reconcilable.includes(event)).map(event => event.sourceId);
+      return performSync(true, new Set([...protectedIds, ...untouched]));
     }
     if (reconciliation.operations.length > MAX_EVENTS_PER_SYNC) {
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Too many calendar changes were required in one synchronization.");
@@ -642,7 +661,7 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       ...calendarSource.map((event) => event.sourceId),
       ...reconcilable.map((event) => event.sourceId)
     ]);
-    const nextSnapshots: Record<string, SourceSnapshotState> = { ...state.sourceSnapshots };
+    const nextSnapshots: Record<string, SourceSnapshotState> = { ...snapshots };
     for (const sourceId of covered) delete nextSnapshots[sourceId];
     Object.assign(nextSnapshots, reconciliation.nextSnapshots);
     // An incomplete read restarts the absence count instead of continuing it.

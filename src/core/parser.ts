@@ -374,6 +374,13 @@ function visibleBrickFields(node: Element): { title: string; className: string; 
 const ACTIVITY_ID_PATTERN = /absid|aftaleid|proeveholdid|aktivitetid/i;
 const EXPLICIT_RANGE_PATTERN = /\d{1,2}\/\d{1,2}-\d{4}\s+\d{1,2}:\d{2}\s+til\s+/i;
 
+/**
+ * More unlinked multi-clock rows than this in one week no longer look like a
+ * few notes (even one per day, weekends included). It may be a layout change
+ * that moved real lessons out of the dated columns, so the read stops.
+ */
+const MAX_AMBIGUOUS_CLOCK_ROWS = 10;
+
 const TOOLTIP_DATE = /(\d{1,2})\/(\d{1,2})-(\d{4})/g;
 const TOOLTIP_CLOCK = /(?:^|[^\d:])(\d{1,2}):(\d{2})(?![\d:])/g;
 
@@ -611,7 +618,7 @@ export function parseLectioSchedule(
   const undatedEntries: Element[] = [];
   const problems: string[] = [];
   let untrackedMarkers = 0;
-  let skippedClockRows = false;
+  let ambiguousClockRows = 0;
   const uncertainDates = new Set<string>();
   let personalForm: Element | undefined;
   let formCount = 0;
@@ -709,11 +716,15 @@ export function parseLectioSchedule(
     const result = classifyUndatedEntry(entry, dates);
     if (result.marker) {
       untrackedMarkers += 1;
-      if (result.ambiguous) skippedClockRows = true;
+      if (result.ambiguous) ambiguousClockRows += 1;
       for (const day of result.days) uncertainDates.add(day);
     } else problems.push(result.layout);
   }
+  if (ambiguousClockRows > MAX_AMBIGUOUS_CLOCK_ROWS) {
+    for (let row = 0; row < ambiguousClockRows; row += 1) problems.push("ROW.BRICK.NO-LINK.TT.CLOCKS.TOO-MANY");
+  }
   if (problems.length > 0) throw layoutError(problems);
+  const skippedClockRows = ambiguousClockRows > 0;
 
   const deduplicated = new Map<string, LectioEvent>();
   for (const event of events) {
