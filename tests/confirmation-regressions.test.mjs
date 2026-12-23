@@ -398,6 +398,25 @@ test('Applying a reviewed repair keeps CLOCKS-protected events and restarts the 
   assert.equal((await h.api.runSync(true)).deleted, 2, 'two new complete reads are needed');
 });
 
+test('With "remove cancelled", repair removes a module shown as cancelled in a week with a CLOCKS row', async () => {
+  let cancelled = false;
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      if (week !== '402026') return timetable({ week });
+      return timetable({ week, rowEntries: rowEntry('10:00 til 12:00'),
+        cells: { '2026-09-30': lesson(902, '2026-09-30', '08:00', '09:00', cancelled ? 'Aflyst!&#10;Biology' : 'Biology') } });
+    }
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  cancelled = true;
+  const preview = await h.api.previewCalendarRepair();
+  assert.equal(preview.changes.map(change => change.kind).join(), 'delete', 'the shown cancellation is not protected by the row');
+  assert.equal((await h.api.applyCalendarRepair(preview.token)).deleted, 1);
+  assert.ok(!hasEntry(h, 902));
+});
+
 test('Repair cannot delete a protected event if the CLOCKS row disappears after preview', async () => {
   const h = await multiWeekServer({ marker: rowEntry('10:00 til 12:00') });
   const preview = await h.api.previewCalendarRepair();
