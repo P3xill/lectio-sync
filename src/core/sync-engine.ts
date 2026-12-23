@@ -537,16 +537,14 @@ export async function updateCalendarColor(calendarId: string, calendarColor: str
   await calendarAdapter().setColor(calendarId, calendarColor);
 }
 
-/** ISO Mondays of the weeks a timetable entry spans, from its local wall-clock times. */
-function spannedWeeks(event: { start: string; end: string }): string[] {
-  const weeks: string[] = [];
-  const last = Date.parse(`${event.end.slice(0, 10)}T12:00:00Z`);
-  for (let day = Date.parse(`${event.start.slice(0, 10)}T12:00:00Z`); day <= last && weeks.length < 60; day += 7 * 86_400_000) {
-    weeks.push(isoWeekKey(new Date(day)));
+/** Whether a wall-clock [start, end) span, or a point without end, overlaps any of the given ISO weeks. */
+function overlapsWeeks(span: { start: string; end?: string }, mondays: ReadonlySet<string>): boolean {
+  for (const monday of mondays) {
+    const from = `${monday}T00:00:00`;
+    const until = `${addDays(monday, 7)}T00:00:00`;
+    if (span.start < until && (span.end ? span.end > from : span.start >= from)) return true;
   }
-  const end = isoWeekKey(new Date(last));
-  if (!weeks.includes(end)) weeks.push(end);
-  return weeks;
+  return false;
 }
 
 /** An absence count a rotating read could not confirm, with what that read saw. */
@@ -657,11 +655,10 @@ async function performSync(
       const snapshot = previous[id];
       const event = shown.get(id);
       if (!snapshot || !event || wanted.has(id) || !listed.has(id) || carry.count <= snapshot.missingStreak) continue;
-      const moduleOutOfSight = !spannedWeeks(event).some(week => rotationWeeks.has(week));
+      const moduleOutOfSight = !overlapsWeeks(event, rotationWeeks);
       const entryOutOfSight = uniqueExisting.filter(entry => entry.sourceId === id && entry.status !== "cancelled").every(entry => {
-        const start = calendarWallTime(entry.content?.start);
-        const end = calendarWallTime(entry.content?.end);
-        return start !== undefined && end !== undefined && !spannedWeeks({ start, end }).some(week => rotationWeeks.has(week));
+        const span = eventSpan(entry.content);
+        return span !== undefined && !overlapsWeeks(span, rotationWeeks);
       });
       if ((carry.shownUnwanted || moduleOutOfSight) && (carry.listed || entryOutOfSight)) {
         previous[id] = { ...snapshot, missingStreak: carry.count };

@@ -872,6 +872,76 @@ test('An entry removed by hand and restored between the rotating and the complet
   assert.ok(hasEntry(h, 123), 'the rotating read saw the week without the entry');
 });
 
+test('A restored entry spanning many weeks is checked against the rotating read by overlap', async () => {
+  let phase = 'active';
+  let saved = [];
+  const h = await scriptedServer(counter => {
+    if (phase === 'rotate' && counter.reads === 2) h.remote.push(...saved);
+    return bio(phase === 'active' ? 'Biology' : 'Aflyst!&#10;Biology');
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  phase = 'cancelled';
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  saved = h.remote.splice(0, 1);
+  saved[0].start = { ...saved[0].start, dateTime: '2025-01-01T08:00:00' };
+  saved[0].end = { ...saved[0].end, dateTime: '2026-11-18T09:00:00' };
+  phase = 'rotate';
+  h.counter.reads = 0;
+  await h.api.runSync(false);
+  assert.equal(h.counter.reads, 2, 'switched to a complete read');
+  assert.ok(hasEntry(h, 123), 'the entry overlaps the weeks the rotating read covered');
+});
+
+function movedCancelledServer({ entryWeek, cells, clock }) {
+  const state = { moved: false };
+  return verifiedServer(core, {
+    now: () => clock.now,
+    state: { settings: { horizonWeeks: 12, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      if (!state.moved && week === entryWeek) return timetable({ week, ...cells });
+      if (state.moved && week === '402026') return timetable({ week, cells: { '2026-09-30': lesson(902, '2026-09-30', '08:00', '09:00', 'Aflyst!&#10;Tur') } });
+      return timetable({ week });
+    }
+  }).then(h => Object.assign(h, { state }));
+}
+
+test('An entry ending at midnight on Monday is out of sight of a rotating read of that week', async () => {
+  const clock = { now: Date.parse('2026-09-30T10:00:00Z') };
+  const trip = '<a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=902" data-tooltip="Tur&#10;23/10-2026 08:00 til 26/10-2026 00:00&#10;Hold: 2x">Tur</a>';
+  const h = await movedCancelledServer({ entryWeek: '432026', cells: { rowEntries: trip }, clock });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  h.state.moved = true;
+  clock.now += 60_000;
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  // The next rotating read covers weeks 40, 41, 42 and 44, where Google does not list the entry.
+  h.data[STATE_KEY].rotationCursor = 1;
+  clock.now += 60_000;
+  assert.equal((await h.api.runSync(false)).deleted, 1);
+});
+
+test('An all-day entry of a moved and cancelled module costs no more complete reads than a timed one', async () => {
+  const counts = [];
+  for (const allDay of [false, true]) {
+    const clock = { now: Date.parse('2026-09-30T10:00:00Z') };
+    const h = await movedCancelledServer({ entryWeek: '522026', cells: { cells: { '2026-12-23': lesson(902, '2026-12-23', '08:00', '09:00', 'Tur') } }, clock });
+    assert.equal((await h.api.runSync(true)).inserted, 1);
+    if (allDay) Object.assign(h.remote[0], { start: { date: '2026-12-23' }, end: { date: '2026-12-24' } });
+    h.state.moved = true;
+    const reads = () => h.requests.filter(r => r.url.includes('SkemaNy.aspx?week=')).length;
+    let complete = 0;
+    for (let run = 0; run < 30 && hasEntry(h, 902); run += 1) {
+      const before = reads();
+      clock.now += 60_000;
+      await h.api.runSync(false);
+      if (reads() - before > 4) complete += 1;
+    }
+    assert.ok(!hasEntry(h, 902), `all-day ${allDay}`);
+    counts.push(complete);
+  }
+  assert.ok(counts[1] <= counts[0], `complete reads: timed ${counts[0]}, all-day ${counts[1]}`);
+});
+
 test('A module and its entry both removed by hand restart the count in complete syncs and repairs', async () => {
   for (const variant of ['complete', 'repair']) {
     let phase = 'active';
