@@ -849,8 +849,8 @@ test('An entry Google lists as deleted does not carry its count into the complet
   assert.ok(hasEntry(h, 123), 'restored between the reads');
 });
 
-test('A module and its entry both removed by hand restart the count in rotating syncs and repairs', async () => {
-  for (const variant of ['rotating', 'repair']) {
+test('A module and its entry both removed by hand restart the count in complete syncs and repairs', async () => {
+  for (const variant of ['complete', 'repair']) {
     let phase = 'active';
     const h = await scriptedServer(() => phase === 'gone' ? {} : bio(phase === 'active' ? 'Biology' : 'Aflyst!&#10;Biology'));
     assert.equal((await h.api.runSync(true)).inserted, 1);
@@ -858,13 +858,61 @@ test('A module and its entry both removed by hand restart the count in rotating 
     assert.equal((await h.api.runSync(true)).deleted, 0);
     const saved = h.remote.splice(0, 1);
     phase = 'gone';
-    if (variant === 'rotating') await h.api.runSync(false);
+    if (variant === 'complete') await h.api.runSync(true);
     else await h.api.applyCalendarRepair((await h.api.previewCalendarRepair()).token);
     assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:123']?.missingStreak ?? 0, 0, variant);
     h.remote.push(...saved);
     await h.api.runSync(true);
     assert.ok(hasEntry(h, 123), `${variant}: one observation is not enough`);
     assert.equal((await h.api.runSync(true)).deleted, 1, variant);
+  }
+});
+
+test('With "remove cancelled", a module moved between two later weeks and cancelled is removed by rotating syncs', async () => {
+  // Week 43 has an ambiguous row; rotating reads never cover weeks 43 and 44 together.
+  let moved = false;
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 12, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      if (week === '432026') return timetable({ week, rowEntries: rowEntry('Mødetid 08:15 – 14:30'), cells: moved ? {} : { '2026-10-21': lesson(500, '2026-10-21') } });
+      if (moved && week === '442026') return timetable({ week, cells: { '2026-10-28': lesson(500, '2026-10-28', '08:00', '09:00', 'Aflyst!&#10;Biology') } });
+      return timetable({ week });
+    }
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  moved = true;
+  for (let run = 0; run < 30 && hasEntry(h, 500); run += 1) await h.api.runSync(false);
+  assert.ok(!hasEntry(h, 500));
+});
+
+test('Removed multi-week activities next to an ambiguous row cause no more complete re-reads than in 0.4.5', async () => {
+  const cases = [
+    { weeks: ['422026', '432026'], from: '16/10-2026', to: '20/10-2026', mode: 'mark', cancelled: false, max: 12 },
+    { weeks: ['422026', '432026'], from: '16/10-2026', to: '20/10-2026', mode: 'mark', cancelled: true, max: 12 },
+    { weeks: ['432026', '442026'], from: '23/10-2026', to: '27/10-2026', mode: 'mark', cancelled: false, max: 0 }
+  ];
+  for (const c of cases) {
+    let present = true;
+    const title = c.cancelled ? 'Aflyst!&#10;Tur' : 'Tur';
+    const trip = `<a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=950" data-tooltip="${title}&#10;${c.from} 08:00 til ${c.to} 16:00&#10;Hold: 2x">Tur</a>`;
+    const h = await verifiedServer(core, {
+      state: { settings: { horizonWeeks: 12, cancellationMode: c.mode } },
+      schedule: url => {
+        const week = new URL(url).searchParams.get('week');
+        return timetable({ week, rowEntries: (present && c.weeks.includes(week) ? trip : '') + (week === '432026' ? rowEntry('Mødetid 08:15 – 14:30') : '') });
+      }
+    });
+    await h.api.runSync(true);
+    present = false;
+    const reads = () => h.requests.filter(r => r.url.includes('SkemaNy.aspx?week=')).length;
+    let complete = 0;
+    for (let run = 0; run < 30; run += 1) {
+      const before = reads();
+      await h.api.runSync(false);
+      if (reads() - before > 4) complete += 1;
+    }
+    assert.ok(complete <= c.max, `${JSON.stringify(c)}: ${complete} complete re-reads`);
   }
 });
 
