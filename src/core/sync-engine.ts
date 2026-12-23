@@ -701,8 +701,8 @@ async function performSync(
       // counts. It switches to a complete read when it sees such a module
       // without its entry, either with a count or for the first time after it
       // was wanted (so it had an entry), or when it would restart the count of
-      // a protected entry of a module last seen as cancelled. Other counts
-      // behave as in 0.4.5.
+      // a protected entry of a module the last sync showed as cancelled. Other
+      // counts behave as in 0.4.5.
       const removing = state.settings.cancellationMode === "remove";
       const deleting = new Set(reconciliation.operations.flatMap(operation => operation.kind === "delete" ? [operation.sourceId] : []));
       const unconfirmed = new Set<string>();
@@ -712,7 +712,10 @@ async function performSync(
           && (snapshot.missingStreak > 0 || snapshot.lectioStatus !== "cancelled")) unconfirmed.add(event.sourceId);
       }
       for (const id of restarted) {
-        if (removing && !wanted.has(id) && state.sourceSnapshots[id]!.lectioStatus === "cancelled") unconfirmed.add(id);
+        const snapshot = state.sourceSnapshots[id]!;
+        // Only a module shown as cancelled by the last successful sync: one
+        // that has since disappeared from Lectio is settled as in 0.4.5.
+        if (removing && !wanted.has(id) && snapshot.lectioStatus === "cancelled" && snapshot.lastSeenAt === state.lastSuccessAt) unconfirmed.add(id);
       }
       for (const id of deleting) unconfirmed.delete(id);
       if (unconfirmed.size > 0 || deleting.size > 0) {

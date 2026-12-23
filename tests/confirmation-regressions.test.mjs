@@ -732,24 +732,29 @@ test('With "remove cancelled", an entry removed by hand restarts the count in ro
 });
 
 test('With "remove cancelled", a module moved out of a week with an ambiguous row and cancelled is removed by rotating syncs', async () => {
-  let moved = false;
-  const h = await verifiedServer(core, {
-    state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
-    schedule: url => {
-      const week = new URL(url).searchParams.get('week');
-      if (week === '402026') return timetable({ week, rowEntries: rowEntry('Mødetid 08:15 – 14:30'), cells: moved ? {} : { '2026-09-30': lesson(500, '2026-09-30') } });
-      if (moved && week === '442026') return timetable({ week, cells: { '2026-10-28': lesson(500, '2026-10-28', '08:00', '09:00', 'Aflyst!&#10;Biology') } });
-      return timetable({ week });
+  for (const horizonWeeks of [4, 12]) {
+    let moved = false;
+    let clock = Date.parse('2026-09-30T10:00:00Z');
+    const h = await verifiedServer(core, {
+      now: () => clock,
+      state: { settings: { horizonWeeks, cancellationMode: 'remove' } },
+      schedule: url => {
+        const week = new URL(url).searchParams.get('week');
+        if (week === '402026') return timetable({ week, rowEntries: rowEntry('Mødetid 08:15 – 14:30'), cells: moved ? {} : { '2026-09-30': lesson(500, '2026-09-30') } });
+        if (moved && week === '442026') return timetable({ week, cells: { '2026-10-28': lesson(500, '2026-10-28', '08:00', '09:00', 'Aflyst!&#10;Biology') } });
+        return timetable({ week });
+      }
+    });
+    assert.equal((await h.api.runSync(true)).inserted, 1);
+    moved = true;
+    const streaks = [];
+    for (let run = 0; run < 12 && hasEntry(h, 500); run += 1) {
+      clock += 60_000;
+      await h.api.runSync(false);
+      streaks.push(h.data[STATE_KEY].sourceSnapshots['absid:500']?.missingStreak);
     }
-  });
-  assert.equal((await h.api.runSync(true)).inserted, 1);
-  moved = true;
-  const streaks = [];
-  for (let run = 0; run < 6 && hasEntry(h, 500); run += 1) {
-    await h.api.runSync(false);
-    streaks.push(h.data[STATE_KEY].sourceSnapshots['absid:500']?.missingStreak);
+    assert.ok(!hasEntry(h, 500), `horizon ${horizonWeeks}, streaks: ${streaks}`);
   }
-  assert.ok(!hasEntry(h, 500), `streaks: ${streaks}`);
 });
 
 test('With "remove cancelled", an entry removed by hand is not deleted early when the complete re-read fails or no longer shows the module', async () => {
@@ -887,28 +892,38 @@ test('With "remove cancelled", a module moved between two later weeks and cancel
 });
 
 test('Removed multi-week activities next to an ambiguous row cause no more complete re-reads than in 0.4.5', async () => {
+  // Each activity is synchronized through its history, then removed from Lectio.
+  const early = { weeks: ['422026', '432026'], from: '16/10-2026', to: '20/10-2026' };
+  const late = { weeks: ['432026', '442026'], from: '23/10-2026', to: '27/10-2026' };
   const cases = [
-    { weeks: ['422026', '432026'], from: '16/10-2026', to: '20/10-2026', mode: 'mark', cancelled: false, max: 12 },
-    { weeks: ['422026', '432026'], from: '16/10-2026', to: '20/10-2026', mode: 'mark', cancelled: true, max: 12 },
-    { weeks: ['432026', '442026'], from: '23/10-2026', to: '27/10-2026', mode: 'mark', cancelled: false, max: 0 }
+    { ...early, mode: 'mark', history: ['active'], max: 12 },
+    { ...early, mode: 'mark', history: ['cancelled'], max: 12 },
+    { ...late, mode: 'mark', history: ['active'], max: 0 },
+    // Shown as cancelled once in "remove" mode before it disappeared: at most one extra complete read.
+    { ...early, mode: 'remove', history: ['active', 'cancelled'], max: 13 },
+    { ...late, mode: 'remove', history: ['active', 'cancelled'], max: 1 }
   ];
   for (const c of cases) {
-    let present = true;
-    const title = c.cancelled ? 'Aflyst!&#10;Tur' : 'Tur';
-    const trip = `<a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=950" data-tooltip="${title}&#10;${c.from} 08:00 til ${c.to} 16:00&#10;Hold: 2x">Tur</a>`;
+    let phase;
+    let clock = Date.parse('2026-09-30T10:00:00Z');
     const h = await verifiedServer(core, {
+      now: () => clock,
       state: { settings: { horizonWeeks: 12, cancellationMode: c.mode } },
       schedule: url => {
         const week = new URL(url).searchParams.get('week');
-        return timetable({ week, rowEntries: (present && c.weeks.includes(week) ? trip : '') + (week === '432026' ? rowEntry('Mødetid 08:15 – 14:30') : '') });
+        const title = phase === 'cancelled' ? 'Aflyst!&#10;Tur' : 'Tur';
+        const trip = `<a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=950" data-tooltip="${title}&#10;${c.from} 08:00 til ${c.to} 16:00&#10;Hold: 2x">Tur</a>`;
+        return timetable({ week, rowEntries: (phase !== 'gone' && c.weeks.includes(week) ? trip : '') + (week === '432026' ? rowEntry('Mødetid 08:15 – 14:30') : '') });
       }
     });
-    await h.api.runSync(true);
-    present = false;
+    for (phase of c.history) { clock += 60_000; await h.api.runSync(true); }
+    assert.ok(hasEntry(h, 950), JSON.stringify(c));
+    phase = 'gone';
     const reads = () => h.requests.filter(r => r.url.includes('SkemaNy.aspx?week=')).length;
     let complete = 0;
     for (let run = 0; run < 30; run += 1) {
       const before = reads();
+      clock += 60_000;
       await h.api.runSync(false);
       if (reads() - before > 4) complete += 1;
     }
