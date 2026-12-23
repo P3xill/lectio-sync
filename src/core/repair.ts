@@ -11,7 +11,7 @@ import { GoogleCalendarAdapter } from "./google-calendar";
 import { SafariCalendarAdapter } from "./safari-calendar";
 import { reconcileEvents } from "./reconcile";
 import { getState, patchState } from "./storage";
-import { acquireCalendarMaintenance, enrichActivityDetails, fetchScheduleWeek, scheduleCoverage, uniqueLectioEvents, verifyCalendarEvidence } from "./sync-engine";
+import { acquireCalendarMaintenance, enrichActivityDetails, fetchScheduleWeek, restartMissingCounts, scheduleCoverage, uniqueLectioEvents, verifyCalendarEvidence } from "./sync-engine";
 import type { ExtensionState, ReconciliationOperation, RepairPreview, SyncSummary } from "./types";
 
 const MAX_REPAIR_EVENTS = 2_000;
@@ -112,6 +112,15 @@ async function performRepairApply(token: string): Promise<SyncSummary> {
       throw new Error("The timetable, settings or calendar changed since review. Check repairs again; nothing was changed.");
     }
     const operations: ReconciliationOperation[] = read.reconciliation.operations;
+    // The repair restarts the count of every module it reviewed. Save that
+    // before the first write, so an interrupted repair cannot leave an older
+    // count that lets a later sync delete after a single observation.
+    const reviewed = new Set([...read.covered, ...read.protectedIds]);
+    if ([...reviewed].some(id => current.sourceSnapshots[id]?.missingStreak)) {
+      await patchState(latest => ({ sourceSnapshots: restartMissingCounts(latest.sourceSnapshots, reviewed) }), latest => {
+        if (binding(latest) !== read.key || JSON.stringify(latest.settings) !== JSON.stringify(read.state.settings)) throw new Error("The timetable or settings changed during repair.");
+      });
+    }
     writeBinding = read.key;
     const summary = await adapter().apply(read.state.googleCalendarId!, operations, async () => {
       const latest = await getState();

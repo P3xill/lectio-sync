@@ -237,7 +237,7 @@ async function readScheduleWeek(
   throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned an unexpected page.");
 }
 
-function restartMissingCounts(
+export function restartMissingCounts(
   snapshots: Record<string, SourceSnapshotState>, ids: ReadonlySet<string>
 ): Record<string, SourceSnapshotState> {
   if (ids.size === 0) return snapshots;
@@ -626,32 +626,35 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     }
     const nowIso = new Date().toISOString();
     const reconciliation = reconcileEvents(desired, reconcilable, state.sourceSnapshots, nowIso);
+    // Modules this read saw and modules it left untouched restart their
+    // absence count. Only modules that stay in the calendar count as seen: a
+    // cancelled module in "remove" mode is due for deletion, not protection.
+    const observed = new Set([
+      ...desired.map(event => event.sourceId),
+      ...uniqueExisting.filter(event => !reconcilable.includes(event)).map(event => event.sourceId)
+    ]);
     // A module may have moved to a week outside the rotating sample.
     // Rebuild the plan from a complete read before issuing any writes.
     if (!completeHorizon && reconciliation.operations.some(operation => operation.kind === "delete")) {
-      // Record this read before the complete re-read: modules it saw and
-      // modules it left untouched restart their absence count. A row or module
-      // that disappears between the two reads, or a failed re-read, can then
-      // not shorten the two complete observations required for deletion.
-      // Only modules that stay in the calendar count as seen: a cancelled
-      // module in "remove" mode is due for deletion, not protection.
-      const observed = [
-        ...desired.map(event => event.sourceId),
-        ...uniqueExisting.filter(event => !reconcilable.includes(event)).map(event => event.sourceId)
-      ];
-      await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, new Set(observed)) }),
+      // Record this read first, so a row or module that disappears between
+      // the two reads, or a failed re-read, cannot shorten the two complete
+      // observations required for deletion.
+      await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, observed) }),
         current => assertCurrentSyncState(current, identity, false));
       return performSync(true);
     }
     if (reconciliation.operations.length > MAX_EVENTS_PER_SYNC) {
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Too many calendar changes were required in one synchronization.");
     }
-    // Restart the count of modules about to be deleted before the first write.
-    // If the calendar update is interrupted after a deletion, a restored entry
-    // then still needs two new observations instead of one.
-    const deleting = new Set(reconciliation.operations.flatMap(operation => operation.kind === "delete" ? [operation.sourceId] : []));
-    if (deleting.size > 0) {
-      await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, deleting) }),
+    // Save the counts this read restarts, and those of modules about to be
+    // deleted, before the first calendar write. If the update is interrupted,
+    // an older count can then not shorten the two observations required
+    // before a later deletion, for example of a restored entry.
+    const restarted = new Set([...observed,
+      ...reconciliation.operations.flatMap(operation => operation.kind === "delete" ? [operation.sourceId] : [])]);
+    if (reconciliation.operations.some(operation => operation.kind !== "noop")
+      && [...restarted].some(id => state.sourceSnapshots[id]?.missingStreak)) {
+      await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, restarted) }),
         current => assertCurrentSyncState(current, identity, false));
     }
     await assertSyncIdentity(identity, false);

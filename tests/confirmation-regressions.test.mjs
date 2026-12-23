@@ -632,6 +632,65 @@ test('An interrupted calendar update cannot let a restored entry be deleted afte
   assert.equal(h.remote.length, 0);
 });
 
+function twoModuleServer() {
+  const modules = { 123: 'active', 124: 'active' };
+  const brick = (id, start, end) => modules[id] === 'gone' ? ''
+    : lesson(id, '2026-09-30', start, end, modules[id] === 'cancelled' ? 'Aflyst!&#10;Biology' : 'Biology');
+  return verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      return week !== '402026' ? timetable({ week })
+        : timetable({ week, cells: { '2026-09-30': brick(123, '08:00', '09:00') + brick(124, '10:00', '11:00') } });
+    }
+  }).then(h => Object.assign(h, { modules }));
+}
+const precondition = () => Response.json({ error: { message: 'Precondition failed' } }, { status: 412 });
+const hasEntry = (h, id) => h.remote.some(event => event.extendedProperties.private.sourceId === `absid:${id}`);
+
+test('An interrupted sync saves the restarted count of a module it saw again', async () => {
+  const h = await twoModuleServer();
+  assert.equal((await h.api.runSync(true)).inserted, 2);
+  h.modules[123] = h.modules[124] = 'cancelled';
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  h.modules[123] = 'active';
+  h.rejectWrite = precondition;
+  await h.api.runSync(true).catch(() => undefined);
+  h.rejectWrite = undefined;
+  assert.ok(hasEntry(h, 124), 'the deletion failed');
+  h.modules[123] = h.modules[124] = 'gone';
+  await h.api.runSync(true);
+  assert.ok(hasEntry(h, 123) && hasEntry(h, 124), 'one observation after the interruption is not enough');
+  assert.equal((await h.api.runSync(true)).deleted, 2);
+});
+
+test('An interrupted calendar repair cannot let a restored entry be deleted after one observation', async () => {
+  const h = await twoModuleServer();
+  assert.equal((await h.api.runSync(true)).inserted, 2);
+  const saved = structuredClone(h.remote);
+  h.modules[123] = h.modules[124] = 'cancelled';
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  const preview = await h.api.previewCalendarRepair();
+  assert.equal(preview.changes.filter(change => change.kind === 'delete').length, 2);
+  let deletes = 0;
+  let deletedId;
+  h.rejectWrite = (url) => {
+    const id = decodeURIComponent(new URL(url).pathname.split('/').at(-1));
+    if ((deletes += 1) > 1) return precondition();
+    deletedId = id;
+    h.remote.splice(h.remote.findIndex(event => event.id === id), 1);
+    return new Response(null, { status: 204 });
+  };
+  await h.api.applyCalendarRepair(preview.token).catch(() => undefined);
+  h.rejectWrite = undefined;
+  assert.ok(deletedId, 'one entry was deleted');
+  h.remote.push(saved.find(event => event.id === deletedId));
+  h.modules[123] = h.modules[124] = 'gone';
+  await h.api.runSync(true);
+  assert.equal(h.remote.length, 2, 'one observation after the interruption is not enough');
+  assert.equal((await h.api.runSync(true)).deleted, 2);
+});
+
 test('With "remove cancelled", switching mode or un-cancelling restarts the count', async () => {
   let cancelled = true;
   const h = await verifiedServer(core, {
