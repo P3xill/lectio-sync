@@ -731,6 +731,60 @@ test('With "remove cancelled", an entry removed by hand restarts the count in ro
   }
 });
 
+test('With "remove cancelled", a module moved out of a week with an ambiguous row and cancelled is removed by rotating syncs', async () => {
+  let moved = false;
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      if (week === '402026') return timetable({ week, rowEntries: rowEntry('Mødetid 08:15 – 14:30'), cells: moved ? {} : { '2026-09-30': lesson(500, '2026-09-30') } });
+      if (moved && week === '442026') return timetable({ week, cells: { '2026-10-28': lesson(500, '2026-10-28', '08:00', '09:00', 'Aflyst!&#10;Biology') } });
+      return timetable({ week });
+    }
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  moved = true;
+  const streaks = [];
+  for (let run = 0; run < 6 && hasEntry(h, 500); run += 1) {
+    await h.api.runSync(false);
+    streaks.push(h.data[STATE_KEY].sourceSnapshots['absid:500']?.missingStreak);
+  }
+  assert.ok(!hasEntry(h, 500), `streaks: ${streaks}`);
+});
+
+test('With "remove cancelled", an entry removed by hand is not deleted early when the complete re-read fails or no longer shows the module', async () => {
+  for (const variant of ['gone', 'fails', 'both gone']) {
+    let state = 'active';
+    let reads = 0;
+    const h = await verifiedServer(core, {
+      state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
+      schedule: url => {
+        const week = new URL(url).searchParams.get('week');
+        if (week !== '402026') return timetable({ week });
+        if (state === 'rotate') {
+          reads += 1;
+          if (reads > 1 && variant === 'fails') throw new Error('Lectio unavailable');
+          if (reads > 1 && variant === 'gone') return timetable({ week });
+        }
+        if (state === 'gone') return timetable({ week });
+        return timetable({ week, cells: { '2026-09-30': lesson(123, '2026-09-30', '08:00', '09:00', state === 'active' ? 'Biology' : 'Aflyst!&#10;Biology') } });
+      }
+    });
+    assert.equal((await h.api.runSync(true)).inserted, 1);
+    state = 'cancelled';
+    assert.equal((await h.api.runSync(true)).deleted, 0);
+    const saved = h.remote.splice(0, 1);
+    if (variant === 'both gone') { state = 'gone'; await h.api.runSync(true); }
+    else { state = 'rotate'; await h.api.runSync(false).catch(() => undefined); }
+    assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:123']?.missingStreak ?? 0, 0, variant);
+    h.remote.push(...saved);
+    state = 'gone';
+    await h.api.runSync(true);
+    assert.ok(hasEntry(h, 123), `${variant}: one observation is not enough`);
+    assert.equal((await h.api.runSync(true)).deleted, 1, variant);
+  }
+});
+
 test('A sync that fails after an unchanged calendar update keeps the restarted count', async () => {
   const h = await twoModuleServer();
   h.modules[124] = 'gone';
