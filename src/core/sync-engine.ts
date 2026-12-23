@@ -646,6 +646,14 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     if (reconciliation.operations.length > MAX_EVENTS_PER_SYNC) {
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Too many calendar changes were required in one synchronization.");
     }
+    // Restart the count of modules about to be deleted before the first write.
+    // If the calendar update is interrupted after a deletion, a restored entry
+    // then still needs two new observations instead of one.
+    const deleting = new Set(reconciliation.operations.flatMap(operation => operation.kind === "delete" ? [operation.sourceId] : []));
+    if (deleting.size > 0) {
+      await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, deleting) }),
+        current => assertCurrentSyncState(current, identity, false));
+    }
     await assertSyncIdentity(identity, false);
     let summary: SyncSummary;
     try {

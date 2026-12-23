@@ -596,6 +596,42 @@ test('With "remove cancelled", a deleted module restarts its count: a restored e
   assert.equal((await h.api.runSync(true)).deleted, 1);
 });
 
+test('An interrupted calendar update cannot let a restored entry be deleted after one observation', async () => {
+  let state = 'active';
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      if (week !== '402026' || state === 'gone') return timetable({ week });
+      const title = state === 'cancelled' ? 'Aflyst!&#10;Biology' : 'Biology';
+      return timetable({ week, cells: { '2026-09-30': lesson(123, '2026-09-30', '08:00', '09:00', title) + lesson(124, '2026-09-30', '10:00', '11:00', title) } });
+    }
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 2);
+  const saved = structuredClone(h.remote);
+  state = 'cancelled';
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  // The first deletion succeeds, the second fails.
+  let deletes = 0;
+  let deletedId;
+  h.rejectWrite = (url) => {
+    const id = decodeURIComponent(new URL(url).pathname.split('/').at(-1));
+    if ((deletes += 1) > 1) return Response.json({ error: { message: 'Precondition failed' } }, { status: 412 });
+    deletedId = id;
+    h.remote.splice(h.remote.findIndex(event => event.id === id), 1);
+    return new Response(null, { status: 204 });
+  };
+  await h.api.runSync(true).catch(() => undefined);
+  h.rejectWrite = undefined;
+  assert.ok(deletedId, 'one entry was deleted');
+  h.remote.push(saved.find(event => event.id === deletedId));
+  state = 'gone';
+  await h.api.runSync(true).catch(() => undefined);
+  assert.ok(h.remote.some(event => event.id === deletedId), 'restored entry needs a second observation');
+  await h.api.runSync(true);
+  assert.equal(h.remote.length, 0);
+});
+
 test('With "remove cancelled", switching mode or un-cancelling restarts the count', async () => {
   let cancelled = true;
   const h = await verifiedServer(core, {
