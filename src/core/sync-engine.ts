@@ -647,13 +647,12 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Too many calendar changes were required in one synchronization.");
     }
     // Save the counts this read restarts, and those of modules about to be
-    // deleted, before the first calendar write. If the update is interrupted,
-    // an older count can then not shorten the two observations required
+    // deleted, before the first calendar write. If the update or a later step
+    // fails, an older count can then not shorten the two observations required
     // before a later deletion, for example of a restored entry.
     const restarted = new Set([...observed,
       ...reconciliation.operations.flatMap(operation => operation.kind === "delete" ? [operation.sourceId] : [])]);
-    if (reconciliation.operations.some(operation => operation.kind !== "noop")
-      && [...restarted].some(id => state.sourceSnapshots[id]?.missingStreak)) {
+    if ([...restarted].some(id => state.sourceSnapshots[id]?.missingStreak)) {
       await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, restarted) }),
         current => assertCurrentSyncState(current, identity, false));
     }
@@ -693,10 +692,11 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     for (const event of calendarSource) {
       const snapshot = nextSnapshots[event.sourceId];
       // A module that is shown but not wanted (cancelled in "remove" mode)
-      // keeps its absence count only when this sync listed no calendar record
-      // for it (its entry lies in a week that was not read), so a rotating
-      // sync cannot keep restarting it. A deleted or listed entry starts over.
-      const kept = wanted.has(event.sourceId) || listed.has(event.sourceId)
+      // keeps its absence count only when a rotating sync listed no calendar
+      // record for it (its entry lies in a week that was not read), so
+      // rotation cannot keep restarting it. A listed or deleted entry, or no
+      // entry at all after a complete read, starts over.
+      const kept = completeHorizon || wanted.has(event.sourceId) || listed.has(event.sourceId)
         ? 0 : state.sourceSnapshots[event.sourceId]?.missingStreak ?? 0;
       nextSnapshots[event.sourceId] = {
         fingerprint: event.fingerprint,

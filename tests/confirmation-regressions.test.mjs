@@ -691,6 +691,39 @@ test('An interrupted calendar repair cannot let a restored entry be deleted afte
   assert.equal((await h.api.runSync(true)).deleted, 2);
 });
 
+test('With "remove cancelled", a complete sync restarts the count of a module whose entry was removed by hand', async () => {
+  const h = await twoModuleServer();
+  h.modules[124] = 'gone';
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  h.modules[123] = 'cancelled';
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  const saved = h.remote.splice(0, 1);
+  await h.api.runSync(true);
+  assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:123']?.missingStreak ?? 0, 0);
+  h.remote.push(...saved);
+  h.modules[123] = 'gone';
+  await h.api.runSync(true);
+  assert.ok(hasEntry(h, 123), 'one observation is not enough');
+  assert.equal((await h.api.runSync(true)).deleted, 1);
+});
+
+test('A sync that fails after an unchanged calendar update keeps the restarted count', async () => {
+  const h = await twoModuleServer();
+  h.modules[124] = 'gone';
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  h.modules[123] = 'gone';
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  h.modules[123] = 'active';
+  const create = h.browser.alarms.create;
+  h.browser.alarms.create = async () => { throw new Error('alarm failed'); };
+  await h.api.runSync(true).catch(() => undefined);
+  h.browser.alarms.create = create;
+  h.modules[123] = 'gone';
+  await h.api.runSync(true);
+  assert.ok(hasEntry(h, 123), 'one observation after the failure is not enough');
+  assert.equal((await h.api.runSync(true)).deleted, 1);
+});
+
 test('With "remove cancelled", switching mode or un-cancelling restarts the count', async () => {
   let cancelled = true;
   const h = await verifiedServer(core, {
