@@ -923,7 +923,10 @@ test('An entry ending at midnight on Monday is out of sight of a rotating read o
 test('A restored entry near a week boundary in another time zone or with milliseconds is not treated as out of sight', async () => {
   const variants = {
     'all-day in a UTC calendar': { start: { date: '2026-10-25' }, end: { date: '2026-10-26' } },
-    'milliseconds after midnight': { start: { dateTime: '2026-10-25T21:00:00Z' }, end: { dateTime: '2026-10-25T23:00:00.500Z' } }
+    'milliseconds after midnight': { start: { dateTime: '2026-10-25T21:00:00Z' }, end: { dateTime: '2026-10-25T23:00:00.500Z' } },
+    'offset start and Copenhagen end': { start: { dateTime: '2026-10-25T21:00:00Z' }, end: { dateTime: '2026-10-26T01:00:00', timeZone: 'Europe/Copenhagen' } },
+    'Copenhagen end with milliseconds': { start: { dateTime: '2026-10-25T21:00:00Z' }, end: { dateTime: '2026-10-26T00:00:00.500', timeZone: 'Europe/Copenhagen' } },
+    'invalid all-day date': { start: { date: '2026-13-40' }, end: { date: '2026-13-40' } }
   };
   for (const [name, times] of Object.entries(variants)) {
     let moved = false;

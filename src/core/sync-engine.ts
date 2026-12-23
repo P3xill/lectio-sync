@@ -1,7 +1,7 @@
 import { hasVerifiedLectioBinding, isPersonalTimetableUrl, lectioIdentityKey } from "./account";
 import type { LectioTimetableOwner } from "./types";
 import browser from "webextension-polyfill";
-import { addWeeks, copenhagenDayStart, getFetchWeekOffsets, getIsoWeek, isoWeekKey, lectioWeekValue, nextSkippedClockWeeks } from "./date";
+import { addWeeks, copenhagenDayStart, formatCopenhagenDateTime, getFetchWeekOffsets, getIsoWeek, isoWeekKey, lectioWeekValue, nextSkippedClockWeeks } from "./date";
 import { mapConcurrent } from "./concurrency";
 import { withBackgroundActivity } from "./background-activity";
 import { fingerprint } from "./crypto";
@@ -547,33 +547,50 @@ function overlapsWeeks(span: { start: string; end?: string }, mondays: ReadonlyS
   return false;
 }
 
+/** The instant of a timed calendar value; for a Copenhagen wall time that occurs twice, the earliest or latest. */
+function entryInstant(value: { dateTime?: string; date?: string; timeZone?: string } | undefined, latest: boolean): number | undefined {
+  const raw = value?.dateTime;
+  if (!raw || value?.date) return undefined;
+  if (/(?:Z|[+-]\d{2}:\d{2})$/i.test(raw)) {
+    const instant = Date.parse(raw);
+    return Number.isFinite(instant) ? instant : undefined;
+  }
+  const match = value.timeZone === "Europe/Copenhagen" ? raw.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,9})?$/) : null;
+  if (!match) return undefined;
+  const wall = Date.parse(`${match[1]}Z`);
+  if (!Number.isFinite(wall)) return undefined;
+  // Copenhagen is one or two hours ahead of UTC.
+  const candidates = [3_600_000, 7_200_000].map(offset => wall - offset)
+    .filter(instant => formatCopenhagenDateTime(new Date(instant)) === match[1]);
+  if (candidates.length === 0) return undefined;
+  return (latest ? Math.max(...candidates) : Math.min(...candidates)) + Math.ceil(Number(match[2] ?? 0) * 1000);
+}
+
+function isCalendarDate(value: string | undefined): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)
+    && Number.isFinite(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value);
+}
+
 /**
  * Whether Google may list a calendar entry for any of the given ISO weeks;
- * undefined when its times are unknown. Entries with an offset are compared
+ * undefined when its times cannot be read safely. Timed values are compared
  * as instants. All-day entries are filtered in the calendar's own time zone,
- * which may differ from Copenhagen, so they are widened by the largest offset.
+ * which the user may have changed, so they are widened by the largest offset.
  */
 function entryMayOverlapWeeks(content: ManagedCalendarEvent["content"], mondays: ReadonlySet<string>): boolean | undefined {
   const start = content?.start;
   const end = content?.end;
   const weekStart = (monday: string) => Date.parse(copenhagenDayStart(new Date(`${monday}T12:00:00Z`)));
-  const overlapsInstants = (from: number, until: number) =>
+  const overlaps = (from: number, until: number) =>
     [...mondays].some(monday => from < weekStart(addDays(monday, 7)) && until > weekStart(monday));
-  if (start?.date) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(start.date)) return undefined;
-    const last = end?.date && /^\d{4}-\d{2}-\d{2}$/.test(end.date) && end.date > start.date ? end.date : addDays(start.date, 1);
+  if (start?.date !== undefined || end?.date !== undefined) {
+    if (!isCalendarDate(start?.date) || !isCalendarDate(end?.date) || end.date <= start.date) return undefined;
     const widen = 14 * 3_600_000;
-    return overlapsInstants(Date.parse(`${start.date}T00:00:00Z`) - widen, Date.parse(`${last}T00:00:00Z`) + widen);
+    return overlaps(Date.parse(`${start.date}T00:00:00Z`) - widen, Date.parse(`${end.date}T00:00:00Z`) + widen);
   }
-  const withOffset = /(?:Z|[+-]\d{2}:\d{2})$/i;
-  if (start?.dateTime && withOffset.test(start.dateTime)) {
-    const from = Date.parse(start.dateTime);
-    if (!Number.isFinite(from)) return undefined;
-    const until = end?.dateTime && withOffset.test(end.dateTime) ? Date.parse(end.dateTime) : NaN;
-    return Number.isFinite(until) && until > from ? overlapsInstants(from, until) : overlapsInstants(from, from + 1);
-  }
-  const span = eventSpan(content);
-  return span ? overlapsWeeks(span, mondays) : undefined;
+  const from = entryInstant(start, false);
+  const until = entryInstant(end, true);
+  return from !== undefined && until !== undefined && until > from ? overlaps(from, until) : undefined;
 }
 
 /** An absence count a rotating read could not confirm, with what that read saw. */
