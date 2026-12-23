@@ -785,6 +785,72 @@ test('With "remove cancelled", an entry removed by hand is not deleted early whe
   }
 });
 
+function scriptedServer(pages) {
+  const counter = { reads: 0 };
+  return verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      if (week !== '402026') return timetable({ week });
+      counter.reads += 1;
+      const page = pages(counter);
+      if (page instanceof Error) throw page;
+      return timetable({ week, ...page });
+    }
+  }).then(h => Object.assign(h, { counter }));
+}
+const bio = title => ({ cells: { '2026-09-30': lesson(123, '2026-09-30', '08:00', '09:00', title) } });
+
+test('A complete re-read does not continue a count the rotating read saw only as uncertain', async () => {
+  let phase = 'active';
+  const h = await scriptedServer(counter => phase === 'active' ? bio('Biology') : phase === 'missing' ? {}
+    : counter.reads === 1 ? { rowEntries: rowEntry('Mødetid 08:15 – 14:30') } : bio('Aflyst!&#10;Biology'));
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  phase = 'missing';
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  phase = 'rotate';
+  h.counter.reads = 0;
+  await h.api.runSync(false);
+  assert.equal(h.counter.reads, 2, 'switched to a complete read');
+  assert.ok(hasEntry(h, 123), 'the uncertain read breaks the count');
+});
+
+test('An entry Google lists as deleted does not carry its count into the complete re-read', async () => {
+  let phase = 'active';
+  const h = await scriptedServer(counter => {
+    if (phase === 'rotate' && counter.reads === 2) h.remote[0].status = 'confirmed';
+    return bio(phase === 'active' ? 'Biology' : 'Aflyst!&#10;Biology');
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  phase = 'cancelled';
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  h.remote[0].status = 'cancelled';
+  phase = 'rotate';
+  h.counter.reads = 0;
+  await h.api.runSync(false);
+  assert.equal(h.counter.reads, 2, 'switched to a complete read');
+  assert.ok(hasEntry(h, 123), 'restored between the reads');
+});
+
+test('A module and its entry both removed by hand restart the count in rotating syncs and repairs', async () => {
+  for (const variant of ['rotating', 'repair']) {
+    let phase = 'active';
+    const h = await scriptedServer(() => phase === 'gone' ? {} : bio(phase === 'active' ? 'Biology' : 'Aflyst!&#10;Biology'));
+    assert.equal((await h.api.runSync(true)).inserted, 1);
+    phase = 'cancelled';
+    assert.equal((await h.api.runSync(true)).deleted, 0);
+    const saved = h.remote.splice(0, 1);
+    phase = 'gone';
+    if (variant === 'rotating') await h.api.runSync(false);
+    else await h.api.applyCalendarRepair((await h.api.previewCalendarRepair()).token);
+    assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:123']?.missingStreak ?? 0, 0, variant);
+    h.remote.push(...saved);
+    await h.api.runSync(true);
+    assert.ok(hasEntry(h, 123), `${variant}: one observation is not enough`);
+    assert.equal((await h.api.runSync(true)).deleted, 1, variant);
+  }
+});
+
 test('A sync that fails after an unchanged calendar update keeps the restarted count', async () => {
   const h = await twoModuleServer();
   h.modules[124] = 'gone';

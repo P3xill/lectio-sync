@@ -77,7 +77,8 @@ async function readRepair() {
   // them. Earlier lookback weeks are no longer synchronized and are not reported.
   const skippedClockWeeks = nextSkippedClockWeeks(undefined, [], coverage.skippedClockWeeks,
     isoWeekKey(base), isoWeekKey(addWeeks(base, state.settings.horizonWeeks + 1)));
-  return { state, key, digest, window, reconciliation, changes, skippedClockWeeks, covered, protectedIds };
+  const liveIds = new Set(existing.filter(event => event.status !== "cancelled").map(event => event.sourceId));
+  return { state, key, digest, window, reconciliation, changes, skippedClockWeeks, covered, protectedIds, liveIds };
 }
 
 async function performRepairPreview(): Promise<RepairPreview> {
@@ -112,10 +113,13 @@ async function performRepairApply(token: string): Promise<SyncSummary> {
       throw new Error("The timetable, settings or calendar changed since review. Check repairs again; nothing was changed.");
     }
     const operations: ReconciliationOperation[] = read.reconciliation.operations;
-    // The repair restarts the count of every module it reviewed. Save that
-    // before the first write, so an interrupted repair cannot leave an older
-    // count that lets a later sync delete after a single observation.
-    const reviewed = new Set([...read.covered, ...read.protectedIds]);
+    // The repair restarts the count of every module it reviewed, and of every
+    // module without a live calendar entry in its window, which is wider than
+    // the synchronized horizon. Save that before the first write, so an
+    // interrupted repair cannot leave an older count that lets a later sync
+    // delete after a single observation.
+    const stale = Object.entries(current.sourceSnapshots).filter(([id, snapshot]) => snapshot.missingStreak && !read.liveIds.has(id)).map(([id]) => id);
+    const reviewed = new Set([...read.covered, ...read.protectedIds, ...stale]);
     if ([...reviewed].some(id => current.sourceSnapshots[id]?.missingStreak)) {
       await patchState(latest => ({ sourceSnapshots: restartMissingCounts(latest.sourceSnapshots, reviewed) }), latest => {
         if (binding(latest) !== read.key || JSON.stringify(latest.settings) !== JSON.stringify(read.state.settings)) throw new Error("The timetable or settings changed during repair.");
@@ -134,7 +138,7 @@ async function performRepairApply(token: string): Promise<SyncSummary> {
     for (const sourceId of read.covered) delete snapshots[sourceId];
     Object.assign(snapshots, read.reconciliation.nextSnapshots);
     // As in normal sync, an incomplete read breaks consecutive absences.
-    for (const id of read.protectedIds) {
+    for (const id of [...read.protectedIds, ...stale]) {
       const snapshot = snapshots[id];
       if (snapshot?.missingStreak) snapshots[id] = { ...snapshot, missingStreak: 0 };
     }

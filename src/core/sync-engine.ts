@@ -537,7 +537,12 @@ export async function updateCalendarColor(calendarId: string, calendarColor: str
   await calendarAdapter().setColor(calendarId, calendarColor);
 }
 
-async function performSync(fullHorizon = false, carried: Readonly<Record<string, number>> = {}): Promise<SyncSummary> {
+/** An absence count a rotating read could not confirm, with what that read saw. */
+interface CarriedCount { count: number; shownUnwanted: boolean; listed: boolean }
+
+async function performSync(
+  fullHorizon = false, carried: Readonly<Record<string, CarriedCount>> = {}, rotationWeeks: ReadonlySet<string> = new Set()
+): Promise<SyncSummary> {
   const state = await getState();
   if (!state.lectioAccount) throw makeSafeError("LECTIO_AUTH_REQUIRED", "Connect Lectio first.");
   if (!state.googleCalendarId || state.calendarReconnectRequired) throw makeSafeError("GOOGLE_AUTH_REQUIRED", "Connect Google Calendar first.");
@@ -627,16 +632,22 @@ async function performSync(fullHorizon = false, carried: Readonly<Record<string,
     const nowIso = new Date().toISOString();
     const wanted = new Set(desired.map(event => event.sourceId));
     const listed = new Set(uniqueExisting.filter(event => event.status !== "cancelled").map(event => event.sourceId));
-    // A complete re-read continues the count of a module that Lectio shows as
-    // cancelled in "remove" mode, as the rotating read found it. Being shown
-    // is positive evidence; any other module starts over.
+    const shown = new Map(calendarSource.map(event => [event.sourceId, event]));
+    // A complete re-read continues a count the rotating read could not
+    // confirm only where that read had no contrary or uncertain evidence, and
+    // only for a live calendar entry. A module Lectio now shows (cancelled in
+    // "remove" mode) must have been shown as unwanted by the rotating read too,
+    // or lie in a week it did not read. A missing module's entry must not have
+    // been listed by the rotating read: there it was protected, not missing.
     const previous = { ...state.sourceSnapshots };
-    for (const event of calendarSource) {
-      const count = carried[event.sourceId] ?? 0;
-      const snapshot = previous[event.sourceId];
-      if (snapshot && !wanted.has(event.sourceId) && listed.has(event.sourceId) && count > snapshot.missingStreak) {
-        previous[event.sourceId] = { ...snapshot, missingStreak: count };
-      }
+    for (const [id, carry] of Object.entries(carried)) {
+      const snapshot = previous[id];
+      if (!snapshot || wanted.has(id) || !listed.has(id) || carry.count <= snapshot.missingStreak) continue;
+      const event = shown.get(id);
+      const confirmable = event
+        ? carry.shownUnwanted || !rotationWeeks.has(isoWeekKey(new Date(`${event.start.slice(0, 10)}T12:00:00Z`)))
+        : !carry.listed;
+      if (confirmable) previous[id] = { ...snapshot, missingStreak: carry.count };
     }
     const reconciliation = reconcileEvents(desired, reconcilable, previous, nowIso);
 
@@ -673,20 +684,28 @@ async function performSync(fullHorizon = false, carried: Readonly<Record<string,
       .filter(([id, snapshot]) => snapshot.missingStreak > 0 && !nextSnapshots[id]?.missingStreak).map(([id]) => id));
 
     if (!completeHorizon) {
-      // A rotating read only restarts the count of modules it saw as wanted.
-      // Any other restart, and any deletion, waits for a complete read: the
-      // module or its calendar entry may be in a week this read did not cover.
+      // A rotating read only restarts the count of modules it saw as wanted,
+      // and only continues counts of entries it listed. Any other count, and
+      // any deletion, waits for a complete read: the module or its calendar
+      // entry may lie in a week this read did not cover, or be gone.
       const deleting = new Set(reconciliation.operations.flatMap(operation => operation.kind === "delete" ? [operation.sourceId] : []));
-      const deferred = [...restarted].filter(id => !wanted.has(id) && !deleting.has(id));
-      if (deferred.length > 0 || deleting.size > 0) {
+      const unconfirmed = Object.entries(state.sourceSnapshots)
+        .filter(([id, snapshot]) => snapshot.missingStreak > 0 && !wanted.has(id) && !deleting.has(id) && (restarted.has(id) || !listed.has(id)))
+        .map(([id]) => id);
+      if (unconfirmed.length > 0 || deleting.size > 0) {
         // Record this read first, so a row or module that disappears between
         // the two reads, or a failed re-read, cannot shorten the two complete
         // observations required for deletion. Planned deletions keep their
         // count for the complete read to confirm.
-        const recorded = new Set([...restarted].filter(id => !deleting.has(id)));
+        const recorded = new Set([...restarted, ...unconfirmed].filter(id => !deleting.has(id)));
         await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, recorded) }),
           current => assertCurrentSyncState(current, identity, false));
-        return performSync(true, Object.fromEntries(deferred.map(id => [id, state.sourceSnapshots[id]!.missingStreak])));
+        // An entry Google lists as deleted starts over.
+        const deletedEntries = new Set(uniqueExisting.filter(event => event.status === "cancelled").map(event => event.sourceId));
+        const carry = Object.fromEntries(unconfirmed.filter(id => listed.has(id) || !deletedEntries.has(id)).map(id => [id, {
+          count: state.sourceSnapshots[id]!.missingStreak, shownUnwanted: shown.has(id), listed: listed.has(id)
+        }]));
+        return performSync(true, carry, new Set(offsets.map(offset => isoWeekKey(addWeeks(baseMonday, offset)))));
       }
     }
     if (reconciliation.operations.length > MAX_EVENTS_PER_SYNC) {
