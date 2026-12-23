@@ -718,7 +718,7 @@ export function parseLectioSchedule(
     if (result.marker) {
       untrackedMarkers += 1;
       // Visible text is part of the key: different entries can share a tooltip.
-      if (result.ambiguous) ambiguousClockRows.add(`${entryTooltip(entry)}\n${cleanText(textContent(entry))}`);
+      if (result.ambiguous) ambiguousClockRows.add(JSON.stringify([entryTooltip(entry), cleanText(textContent(entry))]));
       for (const day of result.days) uncertainDates.add(day);
     } else problems.push(result.layout);
   }

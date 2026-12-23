@@ -678,12 +678,15 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       if (!reconciled.has(event) && snapshot?.missingStreak) nextSnapshots[event.sourceId] = { ...snapshot, missingStreak: 0 };
     }
     const wanted = new Set(desired.map(event => event.sourceId));
+    const listed = new Set(uniqueExisting.map(event => event.sourceId));
     for (const event of calendarSource) {
       const snapshot = nextSnapshots[event.sourceId];
       // A module that is shown but not wanted (cancelled in "remove" mode)
-      // keeps its absence count when its calendar entry lies in a week this
-      // sync did not list, so a rotating sync cannot keep restarting it.
-      const kept = wanted.has(event.sourceId) ? 0 : state.sourceSnapshots[event.sourceId]?.missingStreak ?? 0;
+      // keeps its absence count only when this sync listed no calendar record
+      // for it (its entry lies in a week that was not read), so a rotating
+      // sync cannot keep restarting it. A deleted or listed entry starts over.
+      const kept = wanted.has(event.sourceId) || listed.has(event.sourceId)
+        ? 0 : state.sourceSnapshots[event.sourceId]?.missingStreak ?? 0;
       nextSnapshots[event.sourceId] = {
         fingerprint: event.fingerprint,
         missingStreak: snapshot?.missingStreak ?? kept,

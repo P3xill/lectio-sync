@@ -566,6 +566,63 @@ test('More than 30 different unlinked multi-clock rows in one week stop the read
   // Different visible entries that share one tooltip still count separately.
   const shared = Array.from({ length: 31 }, (_, i) => `<a class="s2skemabrik" data-tooltip="08:00 – 09:00">Modul ${i}</a>`).join('');
   assert.throws(() => parse({ rowEntries: shared }), /TOO-MANY ×31/);
+  // A line break cannot make two different entries share one key.
+  const split = '<a class="s2skemabrik" data-tooltip="08:00 – 09:00&#10;A">B</a><a class="s2skemabrik" data-tooltip="08:00 – 09:00">A\nB</a>';
+  assert.throws(() => parse({ rowEntries: rows(29) + split }), /TOO-MANY ×31/);
+});
+
+test('With "remove cancelled", a deleted module restarts its count: a restored entry needs two more observations', async () => {
+  let state = 'active';
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      return timetable({ week, cells: week === '402026' && state !== 'gone'
+        ? { '2026-09-30': lesson(123, '2026-09-30', '08:00', '09:00', state === 'cancelled' ? 'Aflyst!&#10;Biology' : 'Biology') } : {} });
+    }
+  });
+  const entry = () => h.remote.find(e => e.extendedProperties.private.sourceId === 'absid:123');
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  const saved = structuredClone(entry());
+  state = 'cancelled';
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  assert.equal((await h.api.runSync(true)).deleted, 1);
+  assert.equal(entry(), undefined);
+  assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:123']?.missingStreak ?? 0, 0, 'count restarted after deletion');
+  h.remote.push(saved);
+  state = 'gone';
+  assert.equal((await h.api.runSync(true)).deleted, 0, 'one observation is not enough');
+  assert.ok(entry());
+  assert.equal((await h.api.runSync(true)).deleted, 1);
+});
+
+test('With "remove cancelled", switching mode or un-cancelling restarts the count', async () => {
+  let cancelled = true;
+  const h = await verifiedServer(core, {
+    state: { settings: { horizonWeeks: 4, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      return timetable({ week, cells: week === '402026'
+        ? { '2026-09-30': lesson(123, '2026-09-30', '08:00', '09:00', cancelled ? 'Aflyst!&#10;Biology' : 'Biology') } : {} });
+    }
+  });
+  const present = () => h.remote.some(e => e.extendedProperties.private.sourceId === 'absid:123');
+  cancelled = false;
+  await h.api.runSync(true);
+  cancelled = true;
+  await h.api.runSync(true);
+  h.data[STATE_KEY].settings.cancellationMode = 'mark';
+  await h.api.runSync(true);
+  h.data[STATE_KEY].settings.cancellationMode = 'remove';
+  await h.api.runSync(true);
+  assert.ok(present(), 'mark mode restarted the count');
+  cancelled = false;
+  await h.api.runSync(true);
+  cancelled = true;
+  await h.api.runSync(true);
+  assert.ok(present(), 'un-cancelling restarted the count');
+  await h.api.runSync(true);
+  assert.ok(!present());
 });
 
 function reReadServer(week42) {
