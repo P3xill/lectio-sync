@@ -221,6 +221,7 @@ function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceS
   const lastAttemptAt = validTimestamp(stored.lastAttemptAt);
   const lastSuccessAt = validTimestamp(stored.lastSuccessAt);
   const fullSyncThrough = validTimestamp(stored.fullSyncThrough);
+  const lastCompleteSyncAt = validTimestamp(stored.lastCompleteSyncAt);
   const nextSyncAt = validTimestamp(stored.nextSyncAt);
   const googleCalendarId = boundedIdentifier(stored.googleCalendarId, MAX_IDENTIFIER_LENGTH);
   const googleCalendarName = boundedString(stored.googleCalendarName, 120);
@@ -248,6 +249,7 @@ function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceS
     ...(lastAttemptAt ? { lastAttemptAt } : {}),
     ...(lastSuccessAt ? { lastSuccessAt } : {}),
     ...(lastSuccessAt && skippedClockWeeks ? { skippedClockWeeks } : {}),
+    ...(lastSuccessAt && lastCompleteSyncAt ? { lastCompleteSyncAt } : {}),
     // 0.4.5 stored one flag without its weeks. Read the whole horizon once to
     // find them instead of letting a rotating sync drop the notice.
     ...(fullSyncThrough && stored.lastSyncSkippedMarkers !== true ? { fullSyncThrough } : {}),

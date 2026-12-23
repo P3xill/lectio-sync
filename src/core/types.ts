@@ -46,6 +46,8 @@ export interface ExtensionState {
   /** Mondays (YYYY-MM-DD) of synchronized weeks whose latest read skipped a multi-clock row. */
   skippedClockWeeks?: string[];
   fullSyncThrough?: string;
+  /** When the latest successful synchronization read the whole horizon. */
+  lastCompleteSyncAt?: string;
   nextSyncAt?: string;
   lastError?: SafeError;
   rotationCursor: number;

@@ -874,21 +874,31 @@ test('A module and its entry both removed by hand restart the count in complete 
 });
 
 test('With "remove cancelled", a module moved between two later weeks and cancelled is removed by rotating syncs', async () => {
-  // Week 43 has an ambiguous row; rotating reads never cover weeks 43 and 44 together.
-  let moved = false;
-  const h = await verifiedServer(core, {
-    state: { settings: { horizonWeeks: 12, cancellationMode: 'remove' } },
-    schedule: url => {
-      const week = new URL(url).searchParams.get('week');
-      if (week === '432026') return timetable({ week, rowEntries: rowEntry('Mødetid 08:15 – 14:30'), cells: moved ? {} : { '2026-10-21': lesson(500, '2026-10-21') } });
-      if (moved && week === '442026') return timetable({ week, cells: { '2026-10-28': lesson(500, '2026-10-28', '08:00', '09:00', 'Aflyst!&#10;Biology') } });
-      return timetable({ week });
-    }
-  });
-  assert.equal((await h.api.runSync(true)).inserted, 1);
-  moved = true;
-  for (let run = 0; run < 30 && hasEntry(h, 500); run += 1) await h.api.runSync(false);
-  assert.ok(!hasEntry(h, 500));
+  // Week 43 has an ambiguous row; rotating reads never cover the two weeks together.
+  const cases = [
+    { from: ['432026', '2026-10-21'], to: ['442026', '2026-10-28'] },
+    { from: ['462026', '2026-11-11'], to: ['442026', '2026-10-28'] }
+  ];
+  for (const c of cases) {
+    let moved = false;
+    let clock = Date.parse('2026-09-30T10:00:00Z');
+    const h = await verifiedServer(core, {
+      now: () => clock,
+      state: { settings: { horizonWeeks: 12, cancellationMode: 'remove' } },
+      schedule: url => {
+        const week = new URL(url).searchParams.get('week');
+        const rowEntries = week === '432026' ? rowEntry('Mødetid 08:15 – 14:30') : '';
+        if (!moved && week === c.from[0]) return timetable({ week, rowEntries, cells: { [c.from[1]]: lesson(500, c.from[1]) } });
+        if (moved && week === c.to[0]) return timetable({ week, rowEntries, cells: { [c.to[1]]: lesson(500, c.to[1], '08:00', '09:00', 'Aflyst!&#10;Biology') } });
+        return timetable({ week, rowEntries });
+      }
+    });
+    assert.equal((await h.api.runSync(true)).inserted, 1);
+    moved = true;
+    let runs = 0;
+    for (; runs < 30 && hasEntry(h, 500); runs += 1) { clock += 60_000; await h.api.runSync(false); }
+    assert.ok(!hasEntry(h, 500), `${c.from[0]} → ${c.to[0]}: still present after ${runs} rotating syncs`);
+  }
 });
 
 test('Removed multi-week activities next to an ambiguous row cause no more complete re-reads than in 0.4.5', async () => {

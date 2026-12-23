@@ -701,8 +701,8 @@ async function performSync(
       // counts. It switches to a complete read when it sees such a module
       // without its entry, either with a count or for the first time after it
       // was wanted (so it had an entry), or when it would restart the count of
-      // a protected entry of a module the last sync showed as cancelled. Other
-      // counts behave as in 0.4.5.
+      // a protected entry of a module shown as cancelled since the last
+      // complete read. Other counts behave as in 0.4.5.
       const removing = state.settings.cancellationMode === "remove";
       const deleting = new Set(reconciliation.operations.flatMap(operation => operation.kind === "delete" ? [operation.sourceId] : []));
       const unconfirmed = new Set<string>();
@@ -713,9 +713,10 @@ async function performSync(
       }
       for (const id of restarted) {
         const snapshot = state.sourceSnapshots[id]!;
-        // Only a module shown as cancelled by the last successful sync: one
-        // that has since disappeared from Lectio is settled as in 0.4.5.
-        if (removing && !wanted.has(id) && snapshot.lectioStatus === "cancelled" && snapshot.lastSeenAt === state.lastSuccessAt) unconfirmed.add(id);
+        // Only a module shown as cancelled since the last complete read: one
+        // that a complete read no longer found is settled as in 0.4.5.
+        const shownSinceComplete = !state.lastCompleteSyncAt || Date.parse(snapshot.lastSeenAt) >= Date.parse(state.lastCompleteSyncAt);
+        if (removing && !wanted.has(id) && snapshot.lectioStatus === "cancelled" && shownSinceComplete) unconfirmed.add(id);
       }
       for (const id of deleting) unconfirmed.delete(id);
       if (unconfirmed.size > 0 || deleting.size > 0) {
@@ -773,7 +774,7 @@ async function performSync(
         state.skippedClockWeeks, offsets.map(offset => isoWeekKey(addWeeks(baseMonday, offset))), coverage.skippedClockWeeks,
         isoWeekKey(baseMonday), isoWeekKey(new Date(requiredFullSyncThrough))
       ),
-      ...(completeHorizon ? { fullSyncThrough: requiredFullSyncThrough } : {}),
+      ...(completeHorizon ? { fullSyncThrough: requiredFullSyncThrough, lastCompleteSyncAt: nowIso } : {}),
       lastAttemptAt: nowIso,
       lastError: undefined,
       nextSyncAt,
