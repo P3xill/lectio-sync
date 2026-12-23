@@ -926,7 +926,9 @@ test('A restored entry near a week boundary in another time zone or with millise
     'milliseconds after midnight': { start: { dateTime: '2026-10-25T21:00:00Z' }, end: { dateTime: '2026-10-25T23:00:00.500Z' } },
     'offset start and Copenhagen end': { start: { dateTime: '2026-10-25T21:00:00Z' }, end: { dateTime: '2026-10-26T01:00:00', timeZone: 'Europe/Copenhagen' } },
     'Copenhagen end with milliseconds': { start: { dateTime: '2026-10-25T21:00:00Z' }, end: { dateTime: '2026-10-26T00:00:00.500', timeZone: 'Europe/Copenhagen' } },
-    'invalid all-day date': { start: { date: '2026-13-40' }, end: { date: '2026-13-40' } }
+    'invalid all-day date': { start: { date: '2026-13-40' }, end: { date: '2026-13-40' } },
+    'microseconds after midnight': { start: { dateTime: '2026-10-25T21:00:00Z' }, end: { dateTime: '2026-10-25T23:00:00.000500Z' } },
+    'time that is not text': { start: { dateTime: '2026-10-25T21:00:00Z' }, end: { dateTime: 123, timeZone: 'Europe/Copenhagen' } }
   };
   for (const [name, times] of Object.entries(variants)) {
     let moved = false;

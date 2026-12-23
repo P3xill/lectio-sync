@@ -548,25 +548,30 @@ function overlapsWeeks(span: { start: string; end?: string }, mondays: ReadonlyS
 }
 
 /** The instant of a timed calendar value; for a Copenhagen wall time that occurs twice, the earliest or latest. */
-function entryInstant(value: { dateTime?: string; date?: string; timeZone?: string } | undefined, latest: boolean): number | undefined {
+function entryInstant(value: { dateTime?: unknown; date?: unknown; timeZone?: unknown } | undefined, latest: boolean): number | undefined {
   const raw = value?.dateTime;
-  if (!raw || value?.date) return undefined;
-  if (/(?:Z|[+-]\d{2}:\d{2})$/i.test(raw)) {
-    const instant = Date.parse(raw);
-    return Number.isFinite(instant) ? instant : undefined;
+  if (typeof raw !== "string" || value?.date !== undefined) return undefined;
+  const parts = raw.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})?$/i);
+  if (!parts) return undefined;
+  const [, wallTime, digits, zone] = parts;
+  // Fractions finer than a millisecond round away from the read window's inside.
+  const milliseconds = Number(`0.${digits ?? "0"}`) * 1000;
+  const fraction = latest ? Math.ceil(milliseconds) : Math.floor(milliseconds);
+  if (zone) {
+    const instant = Date.parse(`${wallTime}${zone}`);
+    return Number.isFinite(instant) ? instant + fraction : undefined;
   }
-  const match = value.timeZone === "Europe/Copenhagen" ? raw.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,9})?$/) : null;
-  if (!match) return undefined;
-  const wall = Date.parse(`${match[1]}Z`);
+  if (value?.timeZone !== "Europe/Copenhagen") return undefined;
+  const wall = Date.parse(`${wallTime}Z`);
   if (!Number.isFinite(wall)) return undefined;
   // Copenhagen is one or two hours ahead of UTC.
   const candidates = [3_600_000, 7_200_000].map(offset => wall - offset)
-    .filter(instant => formatCopenhagenDateTime(new Date(instant)) === match[1]);
+    .filter(instant => formatCopenhagenDateTime(new Date(instant)) === wallTime);
   if (candidates.length === 0) return undefined;
-  return (latest ? Math.max(...candidates) : Math.min(...candidates)) + Math.ceil(Number(match[2] ?? 0) * 1000);
+  return (latest ? Math.max(...candidates) : Math.min(...candidates)) + fraction;
 }
 
-function isCalendarDate(value: string | undefined): value is string {
+function isCalendarDate(value: unknown): value is string {
   return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)
     && Number.isFinite(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value);
 }
