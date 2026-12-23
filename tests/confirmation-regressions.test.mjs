@@ -911,13 +911,24 @@ test('An entry ending at midnight on Monday is out of sight of a rotating read o
   const trip = '<a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=902" data-tooltip="Tur&#10;23/10-2026 08:00 til 26/10-2026 00:00&#10;Hold: 2x">Tur</a>';
   const h = await movedCancelledServer({ entryWeek: '432026', cells: { rowEntries: trip }, clock });
   assert.equal((await h.api.runSync(true)).inserted, 1);
+  // Explicit offsets keep the fixture's time filter independent of the machine's time zone.
+  Object.assign(h.remote[0], { start: { dateTime: '2026-10-23T08:00:00+02:00' }, end: { dateTime: '2026-10-26T00:00:00+01:00' } });
   h.state.moved = true;
   clock.now += 60_000;
   assert.equal((await h.api.runSync(true)).deleted, 0);
   // The next rotating read covers weeks 40, 41, 42 and 44, where Google does not list the entry.
   h.data[STATE_KEY].rotationCursor = 1;
   clock.now += 60_000;
+  const before = h.requests.length;
   assert.equal((await h.api.runSync(false)).deleted, 1);
+  const entry = { from: Date.parse('2026-10-23T08:00:00+02:00'), until: Date.parse('2026-10-26T00:00:00+01:00') };
+  // The rotating read ends where the complete read starts reading Lectio from week 40 again.
+  const after = h.requests.slice(before);
+  const rotation = after.slice(0, after.findIndex((request, index) => index > 0 && request.url.includes('SkemaNy.aspx?week=402026')));
+  const windows = rotation.map(request => new URL(request.url).searchParams).filter(query => query.has('timeMin'));
+  assert.ok(windows.length > 0 && rotation.length < after.length, 'a rotating read preceded the complete read');
+  assert.ok(windows.every(query => entry.until <= Date.parse(query.get('timeMin')) || entry.from >= Date.parse(query.get('timeMax'))),
+    'no window of the rotating read lists the entry');
 });
 
 test('A restored entry near a week boundary in another time zone or with milliseconds is not treated as out of sight', async () => {
