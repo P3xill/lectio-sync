@@ -854,6 +854,41 @@ test('An entry Google lists as deleted does not carry its count into the complet
   assert.ok(hasEntry(h, 123), 'restored between the reads');
 });
 
+test('An entry Google lists as deleted without times, restored out of sight of the rotating read, starts over', async () => {
+  let moved = false;
+  let reads40 = 0;
+  let saved;
+  const clock = { now: Date.parse('2026-09-30T10:00:00Z') };
+  const h = await verifiedServer(core, {
+    now: () => clock.now,
+    state: { settings: { horizonWeeks: 12, cancellationMode: 'remove' } },
+    schedule: url => {
+      const week = new URL(url).searchParams.get('week');
+      if (!moved && week === '432026') return timetable({ week, cells: { '2026-10-23': lesson(902, '2026-10-23') } });
+      if (moved && week === '402026') {
+        // Restored in week 43, which the rotating read does not cover, before the complete re-read.
+        if ((reads40 += 1) === 2) h.remote[0] = saved;
+        return timetable({ week, cells: { '2026-09-30': lesson(902, '2026-09-30', '08:00', '09:00', 'Aflyst!&#10;Biology') } });
+      }
+      return timetable({ week });
+    }
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  moved = true;
+  clock.now += 60_000;
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  saved = h.remote[0];
+  const { start, end, ...deleted } = saved;
+  h.remote[0] = { ...deleted, status: 'cancelled' };
+  // The next rotating read covers weeks 40, 41, 42 and 44.
+  h.data[STATE_KEY].rotationCursor = 1;
+  reads40 = 0;
+  clock.now += 60_000;
+  await h.api.runSync(false);
+  assert.equal(reads40, 2, 'switched to a complete read');
+  assert.ok(hasEntry(h, 902), 'the deleted entry did not carry its count');
+});
+
 test('An entry removed by hand and restored between the rotating and the complete read starts over', async () => {
   let phase = 'active';
   let saved = [];
@@ -995,7 +1030,7 @@ test('An all-day entry of a moved and cancelled module costs no more complete re
     assert.ok(!hasEntry(h, 902), `all-day ${allDay}`);
     counts.push(complete);
   }
-  assert.ok(counts[1] <= counts[0], `complete reads: timed ${counts[0]}, all-day ${counts[1]}`);
+  assert.ok(counts[0] <= 2 && counts[1] <= counts[0], `complete reads: timed ${counts[0]}, all-day ${counts[1]}`);
 });
 
 test('A module and its entry both removed by hand restart the count in complete syncs and repairs', async () => {
