@@ -626,19 +626,26 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     }
     const nowIso = new Date().toISOString();
     const reconciliation = reconcileEvents(desired, reconcilable, state.sourceSnapshots, nowIso);
-    // Modules this read saw and modules it left untouched restart their
-    // absence count. Only modules that stay in the calendar count as seen: a
-    // cancelled module in "remove" mode is due for deletion, not protection.
-    const observed = new Set([
-      ...desired.map(event => event.sourceId),
-      ...uniqueExisting.filter(event => !reconcilable.includes(event)).map(event => event.sourceId)
-    ]);
-    // A module may have moved to a week outside the rotating sample.
-    // Rebuild the plan from a complete read before issuing any writes.
-    if (!completeHorizon && reconciliation.operations.some(operation => operation.kind === "delete")) {
+    const wanted = new Set(desired.map(event => event.sourceId));
+    const listed = new Set(uniqueExisting.filter(event => event.status !== "cancelled").map(event => event.sourceId));
+    // A module that is shown but not wanted (cancelled in "remove" mode) with
+    // an absence count but no live calendar entry in the listed weeks: the
+    // entry may lie in a week the rotating sample did not read, or be gone.
+    const unlistedAbsence = calendarSource.some(event => !wanted.has(event.sourceId) && !listed.has(event.sourceId)
+      && state.sourceSnapshots[event.sourceId]?.missingStreak);
+    // A module may have moved to a week outside the rotating sample. Rebuild
+    // the plan from a complete read before issuing any writes.
+    if (!completeHorizon && (unlistedAbsence || reconciliation.operations.some(operation => operation.kind === "delete"))) {
       // Record this read first, so a row or module that disappears between
       // the two reads, or a failed re-read, cannot shorten the two complete
-      // observations required for deletion.
+      // observations required for deletion. Modules this read saw and modules
+      // it left untouched restart their count. Only modules that stay in the
+      // calendar count as seen: a cancelled module in "remove" mode is due
+      // for deletion, not protection.
+      const observed = new Set([
+        ...desired.map(event => event.sourceId),
+        ...uniqueExisting.filter(event => !reconcilable.includes(event)).map(event => event.sourceId)
+      ]);
       await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, observed) }),
         current => assertCurrentSyncState(current, identity, false));
       return performSync(true);
@@ -646,13 +653,36 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     if (reconciliation.operations.length > MAX_EVENTS_PER_SYNC) {
       throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Too many calendar changes were required in one synchronization.");
     }
-    // Save the counts this read restarts, and those of modules about to be
-    // deleted, before the first calendar write. If the update or a later step
-    // fails, an older count can then not shorten the two observations required
-    // before a later deletion, for example of a restored entry.
-    const restarted = new Set([...observed,
-      ...reconciliation.operations.flatMap(operation => operation.kind === "delete" ? [operation.sourceId] : [])]);
-    if ([...restarted].some(id => state.sourceSnapshots[id]?.missingStreak)) {
+
+    const covered = new Set([
+      ...calendarSource.map((event) => event.sourceId),
+      ...reconcilable.map((event) => event.sourceId)
+    ]);
+    const nextSnapshots: Record<string, SourceSnapshotState> = { ...state.sourceSnapshots };
+    for (const sourceId of covered) delete nextSnapshots[sourceId];
+    Object.assign(nextSnapshots, reconciliation.nextSnapshots);
+    // An incomplete read restarts the absence count instead of continuing it.
+    const reconciled = new Set(reconcilable);
+    for (const event of uniqueExisting) {
+      const snapshot = nextSnapshots[event.sourceId];
+      if (!reconciled.has(event) && snapshot?.missingStreak) nextSnapshots[event.sourceId] = { ...snapshot, missingStreak: 0 };
+    }
+    for (const event of calendarSource) {
+      const snapshot = nextSnapshots[event.sourceId];
+      nextSnapshots[event.sourceId] = {
+        fingerprint: event.fingerprint,
+        missingStreak: snapshot?.missingStreak ?? 0,
+        lastSeenAt: nowIso,
+        lectioStatus: event.lectioStatus
+      };
+    }
+    // Save every count this sync restarts before the first calendar write. If
+    // the update or a later step fails, an older count can then not shorten
+    // the two observations required before a later deletion, for example of
+    // a restored entry.
+    const restarted = new Set(Object.entries(state.sourceSnapshots)
+      .filter(([id, snapshot]) => snapshot.missingStreak > 0 && !nextSnapshots[id]?.missingStreak).map(([id]) => id));
+    if (restarted.size > 0) {
       await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, restarted) }),
         current => assertCurrentSyncState(current, identity, false));
     }
@@ -673,38 +703,6 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       } satisfies SafeError;
     }
     await assertSyncIdentity(identity, calendarMutationStarted);
-
-    const covered = new Set([
-      ...calendarSource.map((event) => event.sourceId),
-      ...reconcilable.map((event) => event.sourceId)
-    ]);
-    const nextSnapshots: Record<string, SourceSnapshotState> = { ...state.sourceSnapshots };
-    for (const sourceId of covered) delete nextSnapshots[sourceId];
-    Object.assign(nextSnapshots, reconciliation.nextSnapshots);
-    // An incomplete read restarts the absence count instead of continuing it.
-    const reconciled = new Set(reconcilable);
-    for (const event of uniqueExisting) {
-      const snapshot = nextSnapshots[event.sourceId];
-      if (!reconciled.has(event) && snapshot?.missingStreak) nextSnapshots[event.sourceId] = { ...snapshot, missingStreak: 0 };
-    }
-    const wanted = new Set(desired.map(event => event.sourceId));
-    const listed = new Set(uniqueExisting.map(event => event.sourceId));
-    for (const event of calendarSource) {
-      const snapshot = nextSnapshots[event.sourceId];
-      // A module that is shown but not wanted (cancelled in "remove" mode)
-      // keeps its absence count only when a rotating sync listed no calendar
-      // record for it (its entry lies in a week that was not read), so
-      // rotation cannot keep restarting it. A listed or deleted entry, or no
-      // entry at all after a complete read, starts over.
-      const kept = completeHorizon || wanted.has(event.sourceId) || listed.has(event.sourceId)
-        ? 0 : state.sourceSnapshots[event.sourceId]?.missingStreak ?? 0;
-      nextSnapshots[event.sourceId] = {
-        fingerprint: event.fingerprint,
-        missingStreak: snapshot?.missingStreak ?? kept,
-        lastSeenAt: nowIso,
-        lectioStatus: event.lectioStatus
-      };
-    }
 
     const nextSyncAt = await resetSyncAlarm(state.settings.intervalMinutes);
     await assertSyncIdentity(identity, calendarMutationStarted);

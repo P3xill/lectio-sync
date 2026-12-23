@@ -707,6 +707,30 @@ test('With "remove cancelled", a complete sync restarts the count of a module wh
   assert.equal((await h.api.runSync(true)).deleted, 1);
 });
 
+test('With "remove cancelled", an entry removed by hand restarts the count in rotating and failing syncs', async () => {
+  for (const variant of ['rotating', 'failing']) {
+    const h = await twoModuleServer();
+    h.modules[124] = 'gone';
+    assert.equal((await h.api.runSync(true)).inserted, 1);
+    h.modules[123] = 'cancelled';
+    assert.equal((await h.api.runSync(true)).deleted, 0);
+    const saved = h.remote.splice(0, 1);
+    if (variant === 'rotating') await h.api.runSync(false);
+    else {
+      const create = h.browser.alarms.create;
+      h.browser.alarms.create = async () => { throw new Error('alarm failed'); };
+      await h.api.runSync(true).catch(() => undefined);
+      h.browser.alarms.create = create;
+    }
+    assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:123']?.missingStreak ?? 0, 0, variant);
+    h.remote.push(...saved);
+    h.modules[123] = 'gone';
+    await h.api.runSync(true);
+    assert.ok(hasEntry(h, 123), `${variant}: one observation is not enough`);
+    assert.equal((await h.api.runSync(true)).deleted, 1, variant);
+  }
+});
+
 test('A sync that fails after an unchanged calendar update keeps the restarted count', async () => {
   const h = await twoModuleServer();
   h.modules[124] = 'gone';
