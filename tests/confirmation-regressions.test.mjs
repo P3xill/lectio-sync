@@ -949,6 +949,8 @@ test('A restored entry near a week boundary in another time zone or with millise
     let reads40 = 0;
     const h = await verifiedServer(core, {
       state: { settings: { horizonWeeks: 12, cancellationMode: 'remove' } },
+      // Google lists the restored entry at the complete re-read, whatever the fixture's filter makes of its times.
+      alwaysListed: event => saved.some(entry => entry.id === event.id),
       schedule: url => {
         const week = new URL(url).searchParams.get('week');
         if (!moved && week === '432026') return timetable({ week, cells: { '2026-10-23': lesson(902, '2026-10-23') } });
@@ -969,6 +971,7 @@ test('A restored entry near a week boundary in another time zone or with millise
     await h.api.runSync(false);
     assert.equal(reads40, 2, `${name}: switched to a complete read`);
     assert.ok(hasEntry(h, 902), `${name}: restored entry starts over`);
+    assert.equal(h.data[STATE_KEY].sourceSnapshots['absid:902']?.missingStreak, 1, `${name}: the listed entry was judged, not ignored`);
   }
 });
 
