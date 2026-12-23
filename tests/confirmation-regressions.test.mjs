@@ -854,6 +854,24 @@ test('An entry Google lists as deleted does not carry its count into the complet
   assert.ok(hasEntry(h, 123), 'restored between the reads');
 });
 
+test('An entry removed by hand and restored between the rotating and the complete read starts over', async () => {
+  let phase = 'active';
+  let saved = [];
+  const h = await scriptedServer(counter => {
+    if (phase === 'rotate' && counter.reads === 2) h.remote.push(...saved);
+    return bio(phase === 'active' ? 'Biology' : 'Aflyst!&#10;Biology');
+  });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  phase = 'cancelled';
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  saved = h.remote.splice(0, 1);
+  phase = 'rotate';
+  h.counter.reads = 0;
+  await h.api.runSync(false);
+  assert.equal(h.counter.reads, 2, 'switched to a complete read');
+  assert.ok(hasEntry(h, 123), 'the rotating read saw the week without the entry');
+});
+
 test('A module and its entry both removed by hand restart the count in complete syncs and repairs', async () => {
   for (const variant of ['complete', 'repair']) {
     let phase = 'active';

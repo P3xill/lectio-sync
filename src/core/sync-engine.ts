@@ -550,7 +550,7 @@ function spannedWeeks(event: { start: string; end: string }): string[] {
 }
 
 /** An absence count a rotating read could not confirm, with what that read saw. */
-interface CarriedCount { count: number; shownUnwanted: boolean }
+interface CarriedCount { count: number; shownUnwanted: boolean; listed: boolean }
 
 async function performSync(
   fullHorizon = false, carried: Readonly<Record<string, CarriedCount>> = {}, rotationWeeks: ReadonlySet<string> = new Set()
@@ -649,13 +649,21 @@ async function performSync(
     // confirm only for a module Lectio still shows as unwanted (cancelled in
     // "remove" mode), with a live calendar entry, and only where the rotating
     // read had no contrary or uncertain evidence: it showed the module as
-    // unwanted too, or read none of the weeks the module spans.
+    // unwanted too, or read none of the weeks the module spans. The entry must
+    // have been listed by the rotating read, or lie outside the weeks it
+    // read: an entry missing there was removed, and a restored one starts over.
     const previous = { ...state.sourceSnapshots };
     for (const [id, carry] of Object.entries(carried)) {
       const snapshot = previous[id];
       const event = shown.get(id);
       if (!snapshot || !event || wanted.has(id) || !listed.has(id) || carry.count <= snapshot.missingStreak) continue;
-      if (carry.shownUnwanted || !spannedWeeks(event).some(week => rotationWeeks.has(week))) {
+      const moduleOutOfSight = !spannedWeeks(event).some(week => rotationWeeks.has(week));
+      const entryOutOfSight = uniqueExisting.filter(entry => entry.sourceId === id && entry.status !== "cancelled").every(entry => {
+        const start = calendarWallTime(entry.content?.start);
+        const end = calendarWallTime(entry.content?.end);
+        return start !== undefined && end !== undefined && !spannedWeeks({ start, end }).some(week => rotationWeeks.has(week));
+      });
+      if ((carry.shownUnwanted || moduleOutOfSight) && (carry.listed || entryOutOfSight)) {
         previous[id] = { ...snapshot, missingStreak: carry.count };
       }
     }
@@ -731,7 +739,7 @@ async function performSync(
         const deletedEntries = new Set(uniqueExisting.filter(event => event.status === "cancelled").map(event => event.sourceId));
         const carry = Object.fromEntries([...unconfirmed]
           .filter(id => state.sourceSnapshots[id]!.missingStreak > 0 && (listed.has(id) || !deletedEntries.has(id)))
-          .map(id => [id, { count: state.sourceSnapshots[id]!.missingStreak, shownUnwanted: shown.has(id) }]));
+          .map(id => [id, { count: state.sourceSnapshots[id]!.missingStreak, shownUnwanted: shown.has(id), listed: listed.has(id) }]));
         return performSync(true, carry, new Set(offsets.map(offset => isoWeekKey(addWeeks(baseMonday, offset)))));
       }
     }
