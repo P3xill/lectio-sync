@@ -537,6 +537,18 @@ export async function updateCalendarColor(calendarId: string, calendarColor: str
   await calendarAdapter().setColor(calendarId, calendarColor);
 }
 
+/** ISO Mondays of the weeks a timetable entry spans, from its local wall-clock times. */
+function spannedWeeks(event: { start: string; end: string }): string[] {
+  const weeks: string[] = [];
+  const last = Date.parse(`${event.end.slice(0, 10)}T12:00:00Z`);
+  for (let day = Date.parse(`${event.start.slice(0, 10)}T12:00:00Z`); day <= last && weeks.length < 60; day += 7 * 86_400_000) {
+    weeks.push(isoWeekKey(new Date(day)));
+  }
+  const end = isoWeekKey(new Date(last));
+  if (!weeks.includes(end)) weeks.push(end);
+  return weeks;
+}
+
 /** An absence count a rotating read could not confirm, with what that read saw. */
 interface CarriedCount { count: number; shownUnwanted: boolean; listed: boolean }
 
@@ -645,7 +657,7 @@ async function performSync(
       if (!snapshot || wanted.has(id) || !listed.has(id) || carry.count <= snapshot.missingStreak) continue;
       const event = shown.get(id);
       const confirmable = event
-        ? carry.shownUnwanted || !rotationWeeks.has(isoWeekKey(new Date(`${event.start.slice(0, 10)}T12:00:00Z`)))
+        ? carry.shownUnwanted || !spannedWeeks(event).some(week => rotationWeeks.has(week))
         : !carry.listed;
       if (confirmable) previous[id] = { ...snapshot, missingStreak: carry.count };
     }
@@ -689,8 +701,12 @@ async function performSync(
       // any deletion, waits for a complete read: the module or its calendar
       // entry may lie in a week this read did not cover, or be gone.
       const deleting = new Set(reconciliation.operations.flatMap(operation => operation.kind === "delete" ? [operation.sourceId] : []));
+      // A protected entry of a module last seen as cancelled may belong to a
+      // module now shown in an unread week; other protected entries restart
+      // here, as before.
       const unconfirmed = Object.entries(state.sourceSnapshots)
-        .filter(([id, snapshot]) => snapshot.missingStreak > 0 && !wanted.has(id) && !deleting.has(id) && (restarted.has(id) || !listed.has(id)))
+        .filter(([id, snapshot]) => snapshot.missingStreak > 0 && !wanted.has(id) && !deleting.has(id)
+          && (!listed.has(id) || (restarted.has(id) && snapshot.lectioStatus === "cancelled")))
         .map(([id]) => id);
       if (unconfirmed.length > 0 || deleting.size > 0) {
         // Record this read first, so a row or module that disappears between

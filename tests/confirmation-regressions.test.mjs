@@ -811,8 +811,25 @@ test('A complete re-read does not continue a count the rotating read saw only as
   phase = 'rotate';
   h.counter.reads = 0;
   await h.api.runSync(false);
-  assert.equal(h.counter.reads, 2, 'switched to a complete read');
+  await h.api.runSync(true);
+  assert.equal(h.counter.reads, 2);
   assert.ok(hasEntry(h, 123), 'the uncertain read breaks the count');
+});
+
+test('A complete re-read does not continue the count of a multi-day activity in a week the rotating read saw as uncertain', async () => {
+  // The trip starts on Sunday of week 39 and continues into week 40, which every rotating read covers.
+  let phase = 'active';
+  const trip = title => `<a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=901" data-tooltip="${title}&#10;27/9-2026 08:00 til 29/9-2026 16:00&#10;Hold: 2x">${title}</a>`;
+  const h = await scriptedServer(counter => phase === 'active' ? { rowEntries: trip('Udveksling') }
+    : phase === 'rotate' && counter.reads === 1 ? { rowEntries: rowEntry('Mødetid 08:15 – 14:30') } : { rowEntries: trip('Aflyst!&#10;Udveksling') });
+  assert.equal((await h.api.runSync(true)).inserted, 1);
+  phase = 'cancelled';
+  assert.equal((await h.api.runSync(true)).deleted, 0);
+  phase = 'rotate';
+  h.counter.reads = 0;
+  await h.api.runSync(false);
+  assert.equal(h.counter.reads, 2, 'switched to a complete read');
+  assert.ok(hasEntry(h, 901), 'week 40 was read and uncertain');
 });
 
 test('An entry Google lists as deleted does not carry its count into the complete re-read', async () => {
