@@ -553,7 +553,9 @@ function entryInstant(value: { dateTime?: unknown; date?: unknown; timeZone?: un
   if (typeof raw !== "string" || value?.date !== undefined) return undefined;
   const parts = raw.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})?$/i);
   if (!parts) return undefined;
-  const [, wallTime, digits, zone] = parts;
+  const [, wallTime = "", digits, zone] = parts;
+  const time = wallTime.slice(11);
+  if (!isCalendarDate(wallTime.slice(0, 10)) || !/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(time)) return undefined;
   // Fractions finer than a millisecond round away from the read window's inside.
   const milliseconds = Number(`0.${digits ?? "0"}`) * 1000;
   const fraction = latest ? Math.ceil(milliseconds) : Math.floor(milliseconds);
@@ -588,6 +590,7 @@ function entryMayOverlapWeeks(content: ManagedCalendarEvent["content"], mondays:
   const weekStart = (monday: string) => Date.parse(copenhagenDayStart(new Date(`${monday}T12:00:00Z`)));
   const overlaps = (from: number, until: number) =>
     [...mondays].some(monday => from < weekStart(addDays(monday, 7)) && until > weekStart(monday));
+  if ((start?.date !== undefined && start?.dateTime !== undefined) || (end?.date !== undefined && end?.dateTime !== undefined)) return undefined;
   if (start?.date !== undefined || end?.date !== undefined) {
     if (!isCalendarDate(start?.date) || !isCalendarDate(end?.date) || end.date <= start.date) return undefined;
     const widen = 14 * 3_600_000;
