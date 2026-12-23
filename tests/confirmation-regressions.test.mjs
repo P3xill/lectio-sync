@@ -920,6 +920,40 @@ test('An entry ending at midnight on Monday is out of sight of a rotating read o
   assert.equal((await h.api.runSync(false)).deleted, 1);
 });
 
+test('A restored entry near a week boundary in another time zone or with milliseconds is not treated as out of sight', async () => {
+  const variants = {
+    'all-day in a UTC calendar': { start: { date: '2026-10-25' }, end: { date: '2026-10-26' } },
+    'milliseconds after midnight': { start: { dateTime: '2026-10-25T21:00:00Z' }, end: { dateTime: '2026-10-25T23:00:00.500Z' } }
+  };
+  for (const [name, times] of Object.entries(variants)) {
+    let moved = false;
+    let saved = [];
+    let reads40 = 0;
+    const h = await verifiedServer(core, {
+      state: { settings: { horizonWeeks: 12, cancellationMode: 'remove' } },
+      schedule: url => {
+        const week = new URL(url).searchParams.get('week');
+        if (!moved && week === '432026') return timetable({ week, cells: { '2026-10-23': lesson(902, '2026-10-23') } });
+        if (moved && week === '402026') {
+          if ((reads40 += 1) === 2) h.remote.push(...saved);
+          return timetable({ week, cells: { '2026-09-30': lesson(902, '2026-09-30', '08:00', '09:00', 'Aflyst!&#10;Biology') } });
+        }
+        return timetable({ week });
+      }
+    });
+    assert.equal((await h.api.runSync(true)).inserted, 1);
+    moved = true;
+    assert.equal((await h.api.runSync(true)).deleted, 0);
+    saved = h.remote.splice(0, 1).map(entry => ({ ...entry, ...times }));
+    // The next rotating read covers weeks 40, 41, 42 and 44 and finds no entry.
+    h.data[STATE_KEY].rotationCursor = 1;
+    reads40 = 0;
+    await h.api.runSync(false);
+    assert.equal(reads40, 2, `${name}: switched to a complete read`);
+    assert.ok(hasEntry(h, 902), `${name}: restored entry starts over`);
+  }
+});
+
 test('An all-day entry of a moved and cancelled module costs no more complete reads than a timed one', async () => {
   const counts = [];
   for (const allDay of [false, true]) {

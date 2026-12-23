@@ -547,6 +547,35 @@ function overlapsWeeks(span: { start: string; end?: string }, mondays: ReadonlyS
   return false;
 }
 
+/**
+ * Whether Google may list a calendar entry for any of the given ISO weeks;
+ * undefined when its times are unknown. Entries with an offset are compared
+ * as instants. All-day entries are filtered in the calendar's own time zone,
+ * which may differ from Copenhagen, so they are widened by the largest offset.
+ */
+function entryMayOverlapWeeks(content: ManagedCalendarEvent["content"], mondays: ReadonlySet<string>): boolean | undefined {
+  const start = content?.start;
+  const end = content?.end;
+  const weekStart = (monday: string) => Date.parse(copenhagenDayStart(new Date(`${monday}T12:00:00Z`)));
+  const overlapsInstants = (from: number, until: number) =>
+    [...mondays].some(monday => from < weekStart(addDays(monday, 7)) && until > weekStart(monday));
+  if (start?.date) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(start.date)) return undefined;
+    const last = end?.date && /^\d{4}-\d{2}-\d{2}$/.test(end.date) && end.date > start.date ? end.date : addDays(start.date, 1);
+    const widen = 14 * 3_600_000;
+    return overlapsInstants(Date.parse(`${start.date}T00:00:00Z`) - widen, Date.parse(`${last}T00:00:00Z`) + widen);
+  }
+  const withOffset = /(?:Z|[+-]\d{2}:\d{2})$/i;
+  if (start?.dateTime && withOffset.test(start.dateTime)) {
+    const from = Date.parse(start.dateTime);
+    if (!Number.isFinite(from)) return undefined;
+    const until = end?.dateTime && withOffset.test(end.dateTime) ? Date.parse(end.dateTime) : NaN;
+    return Number.isFinite(until) && until > from ? overlapsInstants(from, until) : overlapsInstants(from, from + 1);
+  }
+  const span = eventSpan(content);
+  return span ? overlapsWeeks(span, mondays) : undefined;
+}
+
 /** An absence count a rotating read could not confirm, with what that read saw. */
 interface CarriedCount { count: number; shownUnwanted: boolean; listed: boolean }
 
@@ -656,10 +685,8 @@ async function performSync(
       const event = shown.get(id);
       if (!snapshot || !event || wanted.has(id) || !listed.has(id) || carry.count <= snapshot.missingStreak) continue;
       const moduleOutOfSight = !overlapsWeeks(event, rotationWeeks);
-      const entryOutOfSight = uniqueExisting.filter(entry => entry.sourceId === id && entry.status !== "cancelled").every(entry => {
-        const span = eventSpan(entry.content);
-        return span !== undefined && !overlapsWeeks(span, rotationWeeks);
-      });
+      const entryOutOfSight = uniqueExisting.filter(entry => entry.sourceId === id && entry.status !== "cancelled")
+        .every(entry => entryMayOverlapWeeks(entry.content, rotationWeeks) === false);
       if ((carry.shownUnwanted || moduleOutOfSight) && (carry.listed || entryOutOfSight)) {
         previous[id] = { ...snapshot, missingStreak: carry.count };
       }
