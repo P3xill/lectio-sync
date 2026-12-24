@@ -4,12 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    if: github.event_name != 'schedule' || vars.CWS_AUTO_PUBLISH == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -21,3 +25,108 @@ jobs:
       - run: npm ci
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run verify
+
+      - name: Exercise Chrome release packaging with test clients
+        env:
+          GOOGLE_OAUTH_CLIENT_ID: 123456-chrome.apps.googleusercontent.com
+          GOOGLE_BRAVE_OAUTH_CLIENT_ID: 123456-brave.apps.googleusercontent.com
+        run: |
+          npm run package:chrome
+          node scripts/chrome-release.mjs check
+
+  package-chrome:
+    outputs:
+      checksum: ${{ steps.digest.outputs.checksum }}
+    needs: verify
+    if: >-
+      github.repository == 'P3xill/lectio-sync' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (vars.CWS_AUTO_PUBLISH == 'true' && (github.event_name == 'push' || github.event_name == 'schedule'))) &&
+      vars.CWS_PUBLISHER_ID != '' && vars.CWS_PROVIDER != '' && vars.CWS_SERVICE_ACCOUNT != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Package the exact manifest version
+        env:
+          GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          GOOGLE_BRAVE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_BRAVE_OAUTH_CLIENT_ID }}
+        run: |
+          npm run package:chrome
+          node scripts/chrome-release.mjs check
+      - id: digest
+        run: echo "checksum=$(sha256sum artifacts/lectio-sync-chrome.zip | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: chrome-release
+          path: artifacts/lectio-sync-chrome.zip
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  publish-chrome:
+    needs: package-chrome
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: chrome-web-store
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: chrome-release
+          path: artifacts
+      - name: Verify the packaged bytes
+        env:
+          CHECKSUM: ${{ needs.package-chrome.outputs.checksum }}
+        run: echo "$CHECKSUM  artifacts/lectio-sync-chrome.zip" | sha256sum --check
+      - name: Check that this is still the latest main commit
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [[ "$head" == "$GITHUB_SHA" ]]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping superseded commit $GITHUB_SHA"
+          fi
+      - name: Obtain a short-lived Chrome Web Store token
+        if: steps.latest.outputs.current == 'true'
+        id: google
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ vars.CWS_PROVIDER }}
+          service_account: ${{ vars.CWS_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Submit Lectio Sync for automatic publication after review
+        if: steps.latest.outputs.current == 'true'
+        env:
+          GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          GOOGLE_BRAVE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_BRAVE_OAUTH_CLIENT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          CWS_TOKEN: ${{ steps.google.outputs.access_token }}
+          CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
+        run: node scripts/chrome-release.mjs publish | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash

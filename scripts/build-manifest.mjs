@@ -21,7 +21,7 @@ if (target === "chrome") {
   const clientId = process.env.GOOGLE_OAUTH_CLIENT_ID ??
     "REPLACE_WITH_CHROME_EXTENSION_OAUTH_CLIENT_ID.apps.googleusercontent.com";
   if (
-    process.env.GOOGLE_OAUTH_CLIENT_ID
+    process.env.GOOGLE_OAUTH_CLIENT_ID !== undefined
     && !/^\d{6,}-[a-z0-9_-]+\.apps\.googleusercontent\.com$/iu.test(clientId)
   ) {
     throw new Error("GOOGLE_OAUTH_CLIENT_ID must be a valid Google Chrome Extension OAuth client ID.");
