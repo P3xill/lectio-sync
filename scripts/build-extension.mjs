@@ -45,7 +45,7 @@ const braveClientId = process.env.GOOGLE_BRAVE_OAUTH_CLIENT_ID
   ?? "REPLACE_WITH_BRAVE_WEB_OAUTH_CLIENT_ID.apps.googleusercontent.com";
 if (
   target === "chrome"
-  && process.env.GOOGLE_BRAVE_OAUTH_CLIENT_ID
+  && process.env.GOOGLE_BRAVE_OAUTH_CLIENT_ID !== undefined
   && !desktopClientIdPattern.test(braveClientId)
 ) {
   throw new Error("GOOGLE_BRAVE_OAUTH_CLIENT_ID must be a valid Google Web application OAuth client ID.");
