@@ -33,6 +33,8 @@ export async function verifiedServer(bundle, options = {}) {
     // Like Google, list every event that overlaps the window, including events
     // that started before it.
     const items = query.has('timeMin') ? remote.filter(event => {
+      // A test may list an entry whose times the filter below cannot read.
+      if (options.alwaysListed?.(event)) return true;
       const start = event.start?.dateTime ?? event.start?.date;
       if (!start) return true;
       const end = event.end?.dateTime ?? event.end?.date;

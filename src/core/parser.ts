@@ -374,6 +374,14 @@ function visibleBrickFields(node: Element): { title: string; className: string; 
 const ACTIVITY_ID_PATTERN = /absid|aftaleid|proeveholdid|aktivitetid/i;
 const EXPLICIT_RANGE_PATTERN = /\d{1,2}\/\d{1,2}-\d{4}\s+\d{1,2}:\d{2}\s+til\s+/i;
 
+/**
+ * More different unlinked multi-clock rows than this in one week no longer
+ * look like notes. It may be a layout change that moved real lessons out of
+ * the dated columns, so the read stops. Rows with identical tooltip and visible
+ * text count once: Lectio can repeat a multi-day entry on every day it covers.
+ */
+const MAX_AMBIGUOUS_CLOCK_ROWS = 30;
+
 const TOOLTIP_DATE = /(\d{1,2})\/(\d{1,2})-(\d{4})/g;
 const TOOLTIP_CLOCK = /(?:^|[^\d:])(\d{1,2}):(\d{2})(?![\d:])/g;
 
@@ -433,7 +441,14 @@ function classifyUndatedEntry(node: Element, dates: Set<string>): { marker: true
     if (!overlapsWeek(range, week)) return { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
     return { marker: true, days: weekDays(week).filter(day => range.start < `${day}T24:00:00` && range.end > `${day}T00:00:00`) };
   }
-  if (shape !== "DATE-CLOCK" && shape !== "DATE" && shape !== "CLOCKS") return { marker: false, layout };
+  // Several clocks without an activity reference never establish an event:
+  // they can come from a note, a title, a span over midnight or a multi-day
+  // entry that starts or ends in another week, and the "date" or "clock" may
+  // be any number in the text. The text is not imported, and the shown week is
+  // verified independently by its dated columns. Protect the whole week
+  // without inventing an event, whatever the text contains.
+  if (shape === "CLOCKS") return { marker: true, days: weekDays(week), ambiguous: true };
+  if (shape !== "DATE-CLOCK" && shape !== "DATE") return { marker: false, layout };
   for (const match of tooltip.matchAll(TOOLTIP_CLOCK)) {
     const hour = Number(match[1]);
     const minute = Number(match[2]);
@@ -443,12 +458,9 @@ function classifyUndatedEntry(node: Element, dates: Set<string>): { marker: true
   }
   const match = tooltip.matchAll(TOOLTIP_DATE).next().value;
   const day = match && markerDay(match);
-  if (match && !day) return { marker: false, layout: `${layout}.BAD-DATE` };
-  if (day && (day < week.from || day >= week.through)) return { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
-  // Clocks can occur in a title or span midnight. Even a single date does
-  // not establish the interval. Protect the week without inventing an event.
-  if (shape === "CLOCKS") return { marker: true, days: weekDays(week), ambiguous: true };
-  return day ? { marker: true, days: [day] } : { marker: false, layout };
+  if (!day) return { marker: false, layout: `${layout}.BAD-DATE` };
+  if (day < week.from || day >= week.through) return { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
+  return { marker: true, days: [day] };
 }
 
 function layoutError(problems: string[]): LectioParserError {
@@ -607,7 +619,7 @@ export function parseLectioSchedule(
   const undatedEntries: Element[] = [];
   const problems: string[] = [];
   let untrackedMarkers = 0;
-  let skippedClockRows = false;
+  const ambiguousClockRows = new Set<string>();
   const uncertainDates = new Set<string>();
   let personalForm: Element | undefined;
   let formCount = 0;
@@ -705,11 +717,16 @@ export function parseLectioSchedule(
     const result = classifyUndatedEntry(entry, dates);
     if (result.marker) {
       untrackedMarkers += 1;
-      if (result.ambiguous) skippedClockRows = true;
+      // Visible text is part of the key: different entries can share a tooltip.
+      if (result.ambiguous) ambiguousClockRows.add(JSON.stringify([entryTooltip(entry), cleanText(textContent(entry))]));
       for (const day of result.days) uncertainDates.add(day);
     } else problems.push(result.layout);
   }
+  if (ambiguousClockRows.size > MAX_AMBIGUOUS_CLOCK_ROWS) {
+    for (let row = 0; row < ambiguousClockRows.size; row += 1) problems.push("ROW.BRICK.NO-LINK.TT.CLOCKS.TOO-MANY");
+  }
   if (problems.length > 0) throw layoutError(problems);
+  const skippedClockRows = ambiguousClockRows.size > 0;
 
   const deduplicated = new Map<string, LectioEvent>();
   for (const event of events) {

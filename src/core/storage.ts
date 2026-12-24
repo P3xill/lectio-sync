@@ -1,5 +1,6 @@
 import { lectioIdentity, sanitizeLectioDisplayName } from "./account";
 import browser from "webextension-polyfill";
+import { MAX_SKIPPED_CLOCK_WEEKS } from "./date";
 import { sanitizeCalendarColor, sanitizeIntervalMinutes } from "./settings";
 import {
   DEFAULT_STATE,
@@ -202,11 +203,25 @@ function sanitizeSnapshots(value: unknown): Record<string, SourceSnapshotState> 
   return Object.fromEntries(entries.slice(0, MAX_STORED_SNAPSHOTS));
 }
 
+function isMondayKey(week: string): boolean {
+  const date = new Date(`${week}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === week && date.getUTCDay() === 1;
+}
+
+function sanitizeWeekKeys(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const weeks = [...new Set(value.filter((week): week is string =>
+    typeof week === "string" && /^\d{4}-\d{2}-\d{2}$/.test(week) && isMondayKey(week)))]
+    .sort().slice(0, MAX_SKIPPED_CLOCK_WEEKS);
+  return weeks.length > 0 ? weeks : undefined;
+}
+
 function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceSnapshotState>): ExtensionState {
   const stored = isRecord(value) ? value : {};
   const lastAttemptAt = validTimestamp(stored.lastAttemptAt);
   const lastSuccessAt = validTimestamp(stored.lastSuccessAt);
   const fullSyncThrough = validTimestamp(stored.fullSyncThrough);
+  const lastCompleteSyncAt = validTimestamp(stored.lastCompleteSyncAt);
   const nextSyncAt = validTimestamp(stored.nextSyncAt);
   const googleCalendarId = boundedIdentifier(stored.googleCalendarId, MAX_IDENTIFIER_LENGTH);
   const googleCalendarName = boundedString(stored.googleCalendarName, 120);
@@ -220,6 +235,7 @@ function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceS
     : DEFAULT_STATE.rotationCursor;
   const lectioAccount = sanitizeLectioAccount(stored.lectioAccount, lastSuccessAt ?? lastAttemptAt);
   const lastError = sanitizeLastError(stored.lastError, lastAttemptAt ?? lastSuccessAt);
+  const skippedClockWeeks = sanitizeWeekKeys(stored.skippedClockWeeks);
 
   return {
     status,
@@ -232,8 +248,11 @@ function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceS
     ...(googleCalendarId && googleCalendarName ? { googleCalendarName } : {}),
     ...(lastAttemptAt ? { lastAttemptAt } : {}),
     ...(lastSuccessAt ? { lastSuccessAt } : {}),
-    ...(lastSuccessAt && stored.lastSyncSkippedMarkers === true ? { lastSyncSkippedMarkers: true } : {}),
-    ...(fullSyncThrough ? { fullSyncThrough } : {}),
+    ...(lastSuccessAt && skippedClockWeeks ? { skippedClockWeeks } : {}),
+    ...(lastSuccessAt && lastCompleteSyncAt ? { lastCompleteSyncAt } : {}),
+    // 0.4.5 stored one flag without its weeks. Read the whole horizon once to
+    // find them instead of letting a rotating sync drop the notice.
+    ...(fullSyncThrough && stored.lastSyncSkippedMarkers !== true ? { fullSyncThrough } : {}),
     ...(nextSyncAt ? { nextSyncAt } : {}),
     ...(lastError ? { lastError } : {})
   };
@@ -268,9 +287,14 @@ export async function setState(state: ExtensionState): Promise<void> {
   await withStateQueue(() => browser.storage.local.set({ [STATE_KEY]: sanitizeState(state) }));
 }
 
-export function patchState(patch: Partial<ExtensionState>, beforeWrite?: (current: ExtensionState) => void): Promise<ExtensionState> {
+/** `patch` may be computed from the current state inside the state queue. */
+export function patchState(
+  update: Partial<ExtensionState> | ((current: ExtensionState) => Partial<ExtensionState>),
+  beforeWrite?: (current: ExtensionState) => void
+): Promise<ExtensionState> {
   return withStateQueue(async () => {
     const current = await readState(true);
+    const patch = typeof update === "function" ? update(current) : update;
     const next: ExtensionState = {
       ...current,
       ...patch,

@@ -3,7 +3,7 @@ import { withBackgroundActivity } from "./background-activity";
 import { hasVerifiedLectioBinding, lectioIdentityKey, personalTimetableLabel } from "./account";
 import { toCalendarEvent } from "./calendar-event";
 import { calendarWallTime } from "./calendar-content";
-import { addWeeks, copenhagenDayStart, getIsoWeek } from "./date";
+import { addWeeks, copenhagenDayStart, getIsoWeek, isoWeekKey, nextSkippedClockWeeks } from "./date";
 import { fingerprint } from "./crypto";
 import { mapConcurrent } from "./concurrency";
 import { createLectioPageFetcher } from "./lectio-session";
@@ -11,7 +11,7 @@ import { GoogleCalendarAdapter } from "./google-calendar";
 import { SafariCalendarAdapter } from "./safari-calendar";
 import { reconcileEvents } from "./reconcile";
 import { getState, patchState } from "./storage";
-import { acquireCalendarMaintenance, enrichActivityDetails, fetchScheduleWeek, scheduleCoverage, uniqueLectioEvents, verifyCalendarEvidence } from "./sync-engine";
+import { acquireCalendarMaintenance, enrichActivityDetails, fetchScheduleWeek, restartMissingCounts, scheduleCoverage, uniqueLectioEvents, verifyCalendarEvidence } from "./sync-engine";
 import type { ExtensionState, ReconciliationOperation, RepairPreview, SyncSummary } from "./types";
 
 const MAX_REPAIR_EVENTS = 2_000;
@@ -46,7 +46,8 @@ async function readRepair() {
   const existing = await adapter().listManaged(state.googleCalendarId!, window);
   if (existing.length > MAX_REPAIR_EVENTS) throw new Error("Too many calendar events to repair safely in one review.");
   // Events missing from an incomplete week are neither proposed nor changed.
-  const reconcilable = await verifyCalendarEvidence(account, existing, desired, coverage.coveredDates, coverage.uncertainDates);
+  const reconcilable = await verifyCalendarEvidence(account, existing, desired, coverage.coveredDates, coverage.uncertainDates,
+    new Set(calendar.map(event => event.sourceId)));
   // Explicit repair reviews can remove confirmed obsolete managed events now;
   // scheduled synchronization retains its two-observation safeguard.
   const confirmedMissing = Object.fromEntries(reconcilable.map(event => [event.sourceId, { fingerprint: event.fingerprint ?? "unknown", missingStreak: 1, lastSeenAt: new Date().toISOString() }]));
@@ -72,7 +73,12 @@ async function readRepair() {
     existing: [...existing].sort((a,b) => a.id.localeCompare(b.id)) });
   const covered = new Set([...calendar.map(event => event.sourceId), ...reconcilable.map(event => event.sourceId)]);
   const protectedIds = existing.map(event => event.sourceId).filter(id => !covered.has(id));
-  return { state, key, digest, window, reconciliation, changes, skippedMarkers: coverage.skippedClockRows, covered, protectedIds };
+  // The review reads every synchronized week, so the notice is recomputed for all of
+  // them. Earlier lookback weeks are no longer synchronized and are not reported.
+  const skippedClockWeeks = nextSkippedClockWeeks(undefined, [], coverage.skippedClockWeeks,
+    isoWeekKey(base), isoWeekKey(addWeeks(base, state.settings.horizonWeeks + 1)));
+  const liveIds = new Set(existing.filter(event => event.status !== "cancelled").map(event => event.sourceId));
+  return { state, key, digest, window, reconciliation, changes, skippedClockWeeks, covered, protectedIds, liveIds };
 }
 
 async function performRepairPreview(): Promise<RepairPreview> {
@@ -107,6 +113,18 @@ async function performRepairApply(token: string): Promise<SyncSummary> {
       throw new Error("The timetable, settings or calendar changed since review. Check repairs again; nothing was changed.");
     }
     const operations: ReconciliationOperation[] = read.reconciliation.operations;
+    // The repair restarts the count of every module it reviewed, and of every
+    // module without a live calendar entry in its window, which is wider than
+    // the synchronized horizon. Save that before the first write, so an
+    // interrupted repair cannot leave an older count that lets a later sync
+    // delete after a single observation.
+    const stale = Object.entries(current.sourceSnapshots).filter(([id, snapshot]) => snapshot.missingStreak && !read.liveIds.has(id)).map(([id]) => id);
+    const reviewed = new Set([...read.covered, ...read.protectedIds, ...stale]);
+    if ([...reviewed].some(id => current.sourceSnapshots[id]?.missingStreak)) {
+      await patchState(latest => ({ sourceSnapshots: restartMissingCounts(latest.sourceSnapshots, reviewed) }), latest => {
+        if (binding(latest) !== read.key || JSON.stringify(latest.settings) !== JSON.stringify(read.state.settings)) throw new Error("The timetable or settings changed during repair.");
+      });
+    }
     writeBinding = read.key;
     const summary = await adapter().apply(read.state.googleCalendarId!, operations, async () => {
       const latest = await getState();
@@ -120,13 +138,13 @@ async function performRepairApply(token: string): Promise<SyncSummary> {
     for (const sourceId of read.covered) delete snapshots[sourceId];
     Object.assign(snapshots, read.reconciliation.nextSnapshots);
     // As in normal sync, an incomplete read breaks consecutive absences.
-    for (const id of read.protectedIds) {
+    for (const id of [...read.protectedIds, ...stale]) {
       const snapshot = snapshots[id];
       if (snapshot?.missingStreak) snapshots[id] = { ...snapshot, missingStreak: 0 };
     }
     await patchState({
       sourceSnapshots: snapshots, status: "healthy", lastError: undefined, lastSuccessAt: new Date().toISOString(),
-      lastSyncSkippedMarkers: read.skippedMarkers ? true : undefined, fullSyncThrough: undefined
+      skippedClockWeeks: read.skippedClockWeeks, fullSyncThrough: undefined
     }, current => {
       if (binding(current) !== read.key || JSON.stringify(current.settings) !== JSON.stringify(read.state.settings)) throw new Error("The timetable or settings changed during repair.");
     });

@@ -41,6 +41,45 @@ export function lectioWeekValue(date: Date): string {
   return `${String(week).padStart(2, "0")}${year}`;
 }
 
+/** Monday (YYYY-MM-DD) of the Copenhagen ISO week holding a date. */
+export function isoWeekKey(date: Date): string {
+  return getIsoWeek(date).monday.toISOString().slice(0, 10);
+}
+
+export const MAX_SKIPPED_CLOCK_WEEKS = 60;
+
+/**
+ * Weeks whose latest read contained a skipped multi-clock row. A sync only
+ * replaces the result for the weeks it read, so a rotating sync keeps the
+ * notice for weeks it did not read. Weeks before `from` or from `through`
+ * on are no longer synchronized and are dropped.
+ */
+export function nextSkippedClockWeeks(
+  previous: readonly string[] | undefined, read: Iterable<string>, found: Iterable<string>, from: string, through: string
+): string[] | undefined {
+  const readWeeks = new Set(read);
+  const weeks = new Set([...(previous ?? []).filter(week => !readWeeks.has(week)), ...found]);
+  const result = [...weeks].filter(week => week >= from && week < through).sort().slice(0, MAX_SKIPPED_CLOCK_WEEKS);
+  return result.length > 0 ? result : undefined;
+}
+
+/**
+ * Popup text naming the weeks with skipped multi-clock rows. Weeks that have
+ * passed or lie beyond the horizon are hidden before the next sync drops them.
+ */
+export function skippedClockWeeksNotice(
+  weeks: readonly string[] | undefined, horizonWeeks: number, now = new Date()
+): string | undefined {
+  const monday = getIsoWeek(now).monday;
+  const from = isoWeekKey(monday);
+  const through = isoWeekKey(addWeeks(monday, horizonWeeks + 1));
+  const current = (weeks ?? []).filter(week => week >= from && week < through);
+  if (current.length === 0) return undefined;
+  const numbers = [...new Set([...current].sort().map(week => String(getIsoWeek(new Date(`${week}T12:00:00Z`)).week)))];
+  const list = new Intl.ListFormat("da", { style: "long", type: "conjunction" }).format(numbers);
+  return `Skemaposter med flere tidspunkter og uden aktivitetslink blev sprunget over i uge ${list}. Se dem i Lectio.`;
+}
+
 export function getFetchWeekOffsets(initialSync: boolean, horizonWeeks: number, rotationCursor: number): number[] {
   if (initialSync) {
     return Array.from({ length: horizonWeeks + 1 }, (_, offset) => offset);

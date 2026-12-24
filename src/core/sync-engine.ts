@@ -1,7 +1,7 @@
 import { hasVerifiedLectioBinding, isPersonalTimetableUrl, lectioIdentityKey } from "./account";
 import type { LectioTimetableOwner } from "./types";
 import browser from "webextension-polyfill";
-import { addWeeks, copenhagenDayStart, getFetchWeekOffsets, getIsoWeek, lectioWeekValue } from "./date";
+import { addWeeks, copenhagenDayStart, formatCopenhagenDateTime, getFetchWeekOffsets, getIsoWeek, isoWeekKey, lectioWeekValue, nextSkippedClockWeeks } from "./date";
 import { mapConcurrent } from "./concurrency";
 import { withBackgroundActivity } from "./background-activity";
 import { fingerprint } from "./crypto";
@@ -237,8 +237,19 @@ async function readScheduleWeek(
   throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned an unexpected page.");
 }
 
+export function restartMissingCounts(
+  snapshots: Record<string, SourceSnapshotState>, ids: ReadonlySet<string>
+): Record<string, SourceSnapshotState> {
+  if (ids.size === 0) return snapshots;
+  const next = { ...snapshots };
+  for (const id of ids) {
+    if (next[id]?.missingStreak) next[id] = { ...next[id]!, missingStreak: 0 };
+  }
+  return next;
+}
+
 export function scheduleCoverage() {
-  return { coveredDates: new Set<string>(), uncertainDates: new Set<string>(), skippedClockRows: false };
+  return { coveredDates: new Set<string>(), uncertainDates: new Set<string>(), skippedClockWeeks: new Set<string>() };
 }
 
 /**
@@ -253,7 +264,7 @@ export async function fetchScheduleWeek(
   const parsed = await readScheduleWeek(account, weekDate, fetchLectioPage, false);
   // Keep marker days even when Lectio hides their columns. A Sunday event
   // can extend into a fully read Monday and must still be protected.
-  if (parsed.skippedClockRows) coverage.skippedClockRows = true;
+  if (parsed.skippedClockRows) coverage.skippedClockWeeks.add(isoWeekKey(weekDate));
   for (const date of parsed.uncertainDates) coverage.uncertainDates.add(date);
   for (const date of parsed.dates) {
     if (!parsed.uncertainDates.includes(date)) coverage.coveredDates.add(date);
@@ -309,7 +320,7 @@ function eventWeeks(span: { start: string; end?: string }): string[] {
  */
 export async function verifyCalendarEvidence(
   account: LectioTimetableOwner, existing: ManagedCalendarEvent[], desired: CalendarEventInput[], dates: Set<string>,
-  uncertainDates: Set<string> = new Set()
+  uncertainDates: Set<string> = new Set(), shown: ReadonlySet<string> = new Set()
 ): Promise<ManagedCalendarEvent[]> {
   const present = new Set(desired.map(event => event.sourceId));
   if (__TARGET_BROWSER__ !== "safari") await verifyGoogleOwner(account, existing);
@@ -321,6 +332,9 @@ export async function verifyCalendarEvidence(
   const untouched = new Set<ManagedCalendarEvent>();
   for (const event of existing) {
     if (event.status === "cancelled" || present.has(event.sourceId)) continue;
+    // Lectio showed this module but it is not wanted (cancelled in "remove"
+    // mode). That is positive evidence, not an absence on an uncertain day.
+    if (shown.has(event.sourceId)) continue;
     const span = eventSpan(event.content);
     const overlapped = !span ? [] : span.end
       ? readDays.filter(day => span.start < `${day}T24:00:00` && span.end! > `${day}T00:00:00`)
@@ -523,7 +537,76 @@ export async function updateCalendarColor(calendarId: string, calendarColor: str
   await calendarAdapter().setColor(calendarId, calendarColor);
 }
 
-async function performSync(fullHorizon = false): Promise<SyncSummary> {
+/** Whether a wall-clock [start, end) span, or a point without end, overlaps any of the given ISO weeks. */
+function overlapsWeeks(span: { start: string; end?: string }, mondays: ReadonlySet<string>): boolean {
+  for (const monday of mondays) {
+    const from = `${monday}T00:00:00`;
+    const until = `${addDays(monday, 7)}T00:00:00`;
+    if (span.start < until && (span.end ? span.end > from : span.start >= from)) return true;
+  }
+  return false;
+}
+
+/** The instant of a timed calendar value; for a Copenhagen wall time that occurs twice, the earliest or latest. */
+function entryInstant(value: { dateTime?: unknown; date?: unknown; timeZone?: unknown } | undefined, latest: boolean): number | undefined {
+  const raw = value?.dateTime;
+  if (typeof raw !== "string" || value?.date !== undefined) return undefined;
+  const parts = raw.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})?$/i);
+  if (!parts) return undefined;
+  const [, wallTime = "", digits, zone] = parts;
+  const time = wallTime.slice(11);
+  if (!isCalendarDate(wallTime.slice(0, 10)) || !/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(time)) return undefined;
+  // Fractions finer than a millisecond round away from the read window's inside.
+  const milliseconds = Number(`0.${digits ?? "0"}`) * 1000;
+  const fraction = latest ? Math.ceil(milliseconds) : Math.floor(milliseconds);
+  if (zone) {
+    const instant = Date.parse(`${wallTime}${zone}`);
+    return Number.isFinite(instant) ? instant + fraction : undefined;
+  }
+  if (value?.timeZone !== "Europe/Copenhagen") return undefined;
+  const wall = Date.parse(`${wallTime}Z`);
+  if (!Number.isFinite(wall)) return undefined;
+  // Copenhagen is one or two hours ahead of UTC.
+  const candidates = [3_600_000, 7_200_000].map(offset => wall - offset)
+    .filter(instant => formatCopenhagenDateTime(new Date(instant)) === wallTime);
+  if (candidates.length === 0) return undefined;
+  return (latest ? Math.max(...candidates) : Math.min(...candidates)) + fraction;
+}
+
+function isCalendarDate(value: unknown): value is string {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)
+    && Number.isFinite(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().startsWith(value);
+}
+
+/**
+ * Whether Google may list a calendar entry for any of the given ISO weeks;
+ * undefined when its times cannot be read safely. Timed values are compared
+ * as instants. All-day entries are filtered in the calendar's own time zone,
+ * which the user may have changed, so they are widened by the largest offset.
+ */
+function entryMayOverlapWeeks(content: ManagedCalendarEvent["content"], mondays: ReadonlySet<string>): boolean | undefined {
+  const start = content?.start;
+  const end = content?.end;
+  const weekStart = (monday: string) => Date.parse(copenhagenDayStart(new Date(`${monday}T12:00:00Z`)));
+  const overlaps = (from: number, until: number) =>
+    [...mondays].some(monday => from < weekStart(addDays(monday, 7)) && until > weekStart(monday));
+  if ((start?.date !== undefined && start?.dateTime !== undefined) || (end?.date !== undefined && end?.dateTime !== undefined)) return undefined;
+  if (start?.date !== undefined || end?.date !== undefined) {
+    if (!isCalendarDate(start?.date) || !isCalendarDate(end?.date) || end.date <= start.date) return undefined;
+    const widen = 14 * 3_600_000;
+    return overlaps(Date.parse(`${start.date}T00:00:00Z`) - widen, Date.parse(`${end.date}T00:00:00Z`) + widen);
+  }
+  const from = entryInstant(start, false);
+  const until = entryInstant(end, true);
+  return from !== undefined && until !== undefined && until > from ? overlaps(from, until) : undefined;
+}
+
+/** An absence count a rotating read could not confirm, with what that read saw. */
+interface CarriedCount { count: number; shownUnwanted: boolean; listed: boolean }
+
+async function performSync(
+  fullHorizon = false, carried: Readonly<Record<string, CarriedCount>> = {}, rotationWeeks: ReadonlySet<string> = new Set()
+): Promise<SyncSummary> {
   const state = await getState();
   if (!state.lectioAccount) throw makeSafeError("LECTIO_AUTH_REQUIRED", "Connect Lectio first.");
   if (!state.googleCalendarId || state.calendarReconnectRequired) throw makeSafeError("GOOGLE_AUTH_REQUIRED", "Connect Google Calendar first.");
@@ -601,7 +684,8 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
     const uniqueExisting = [...new Map(existing.map((event) => [event.id, event])).values()];
     let reconcilable: ManagedCalendarEvent[];
     try {
-      reconcilable = await verifyCalendarEvidence(lectioAccount, uniqueExisting, desired, coverage.coveredDates, coverage.uncertainDates);
+      reconcilable = await verifyCalendarEvidence(lectioAccount, uniqueExisting, desired, coverage.coveredDates, coverage.uncertainDates,
+        new Set(calendarSource.map(event => event.sourceId)));
     } catch (error) {
       if (error instanceof CalendarOwnerMismatch) {
         calendarMissing = true;
@@ -610,33 +694,29 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
       throw error;
     }
     const nowIso = new Date().toISOString();
-    const reconciliation = reconcileEvents(desired, reconcilable, state.sourceSnapshots, nowIso);
-    // A module may have moved to a week outside the rotating sample.
-    // Rebuild the plan from a complete read before issuing any writes.
-    if (!completeHorizon && reconciliation.operations.some(operation => operation.kind === "delete")) {
-      await assertSyncIdentity(identity, false);
-      return performSync(true);
+    const wanted = new Set(desired.map(event => event.sourceId));
+    const listed = new Set(uniqueExisting.filter(event => event.status !== "cancelled").map(event => event.sourceId));
+    const shown = new Map(calendarSource.map(event => [event.sourceId, event]));
+    // A complete re-read continues a count the rotating read could not
+    // confirm only for a module Lectio still shows as unwanted (cancelled in
+    // "remove" mode), with a live calendar entry, and only where the rotating
+    // read had no contrary or uncertain evidence: it showed the module as
+    // unwanted too, or read none of the weeks the module spans. The entry must
+    // have been listed by the rotating read, or lie outside the weeks it
+    // read: an entry missing there was removed, and a restored one starts over.
+    const previous = { ...state.sourceSnapshots };
+    for (const [id, carry] of Object.entries(carried)) {
+      const snapshot = previous[id];
+      const event = shown.get(id);
+      if (!snapshot || !event || wanted.has(id) || !listed.has(id) || carry.count <= snapshot.missingStreak) continue;
+      const moduleOutOfSight = !overlapsWeeks(event, rotationWeeks);
+      const entryOutOfSight = uniqueExisting.filter(entry => entry.sourceId === id && entry.status !== "cancelled")
+        .every(entry => entryMayOverlapWeeks(entry.content, rotationWeeks) === false);
+      if ((carry.shownUnwanted || moduleOutOfSight) && (carry.listed || entryOutOfSight)) {
+        previous[id] = { ...snapshot, missingStreak: carry.count };
+      }
     }
-    if (reconciliation.operations.length > MAX_EVENTS_PER_SYNC) {
-      throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Too many calendar changes were required in one synchronization.");
-    }
-    await assertSyncIdentity(identity, false);
-    let summary: SyncSummary;
-    try {
-      summary = await adapter.apply(activeCalendarId, reconciliation.operations, async () => {
-        await assertSyncIdentity(identity, calendarMutationStarted);
-        calendarMutationStarted = true;
-      });
-    } catch (error) {
-      if (__TARGET_BROWSER__ === "safari" || !calendarMutationStarted) throw error;
-      const interrupted = errorFromUnknown(error);
-      throw {
-        ...interrupted,
-        message: "Calendar synchronization was interrupted. Some changes may have been applied; the next sync will reconcile them.",
-        calendarMayHaveChanged: true
-      } satisfies SafeError;
-    }
-    await assertSyncIdentity(identity, calendarMutationStarted);
+    const reconciliation = reconcileEvents(desired, reconcilable, previous, nowIso);
 
     const covered = new Set([
       ...calendarSource.map((event) => event.sourceId),
@@ -660,14 +740,98 @@ async function performSync(fullHorizon = false): Promise<SyncSummary> {
         lectioStatus: event.lectioStatus
       };
     }
+    // After a complete read, a count without a live calendar entry in the
+    // horizon has nothing left to count: the entry is gone or long past.
+    if (completeHorizon) {
+      for (const [id, snapshot] of Object.entries(nextSnapshots)) {
+        if (snapshot.missingStreak && !listed.has(id)) nextSnapshots[id] = { ...snapshot, missingStreak: 0 };
+      }
+    }
+    const restarted = new Set(Object.entries(state.sourceSnapshots)
+      .filter(([id, snapshot]) => snapshot.missingStreak > 0 && !nextSnapshots[id]?.missingStreak).map(([id]) => id));
+
+    if (!completeHorizon) {
+      // In "remove" mode, a module Lectio shows as cancelled may have its
+      // calendar entry in a week this rotating read did not list, or in a
+      // protected week, while the module itself is shown in a week this read
+      // did not cover. A rotating read never deletes and cannot settle those
+      // counts. It switches to a complete read when it sees such a module
+      // without its entry, either with a count or for the first time after it
+      // was wanted (so it had an entry), or when it would restart the count of
+      // a protected entry of a module shown as cancelled since the last
+      // complete read. Other counts behave as in 0.4.5.
+      const removing = state.settings.cancellationMode === "remove";
+      const deleting = new Set(reconciliation.operations.flatMap(operation => operation.kind === "delete" ? [operation.sourceId] : []));
+      const unconfirmed = new Set<string>();
+      for (const event of calendarSource) {
+        const snapshot = state.sourceSnapshots[event.sourceId];
+        if (!wanted.has(event.sourceId) && !listed.has(event.sourceId) && snapshot
+          && (snapshot.missingStreak > 0 || snapshot.lectioStatus !== "cancelled")) unconfirmed.add(event.sourceId);
+      }
+      for (const id of restarted) {
+        const snapshot = state.sourceSnapshots[id]!;
+        // Only a module shown as cancelled since the last complete read: one
+        // that a complete read no longer found is settled as in 0.4.5.
+        const shownSinceComplete = !state.lastCompleteSyncAt || Date.parse(snapshot.lastSeenAt) >= Date.parse(state.lastCompleteSyncAt);
+        if (removing && !wanted.has(id) && snapshot.lectioStatus === "cancelled" && shownSinceComplete) unconfirmed.add(id);
+      }
+      for (const id of deleting) unconfirmed.delete(id);
+      if (unconfirmed.size > 0 || deleting.size > 0) {
+        // Record this read first, so a row or module that disappears between
+        // the two reads, or a failed re-read, cannot shorten the two complete
+        // observations required for deletion. Planned deletions keep their
+        // count for the complete read to confirm.
+        const recorded = new Set([...restarted].filter(id => !deleting.has(id)));
+        await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, recorded) }),
+          current => assertCurrentSyncState(current, identity, false));
+        // An entry Google lists as deleted starts over.
+        const deletedEntries = new Set(uniqueExisting.filter(event => event.status === "cancelled").map(event => event.sourceId));
+        const carry = Object.fromEntries([...unconfirmed]
+          .filter(id => state.sourceSnapshots[id]!.missingStreak > 0 && (listed.has(id) || !deletedEntries.has(id)))
+          .map(id => [id, { count: state.sourceSnapshots[id]!.missingStreak, shownUnwanted: shown.has(id), listed: listed.has(id) }]));
+        return performSync(true, carry, new Set(offsets.map(offset => isoWeekKey(addWeeks(baseMonday, offset)))));
+      }
+    }
+    if (reconciliation.operations.length > MAX_EVENTS_PER_SYNC) {
+      throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Too many calendar changes were required in one synchronization.");
+    }
+    // Save every count this sync restarts before the first calendar write. If
+    // the update or a later step fails, an older count can then not shorten
+    // the two observations required before a later deletion, for example of
+    // a restored entry.
+    if (restarted.size > 0) {
+      await patchState(current => ({ sourceSnapshots: restartMissingCounts(current.sourceSnapshots, restarted) }),
+        current => assertCurrentSyncState(current, identity, false));
+    }
+    await assertSyncIdentity(identity, false);
+    let summary: SyncSummary;
+    try {
+      summary = await adapter.apply(activeCalendarId, reconciliation.operations, async () => {
+        await assertSyncIdentity(identity, calendarMutationStarted);
+        calendarMutationStarted = true;
+      });
+    } catch (error) {
+      if (__TARGET_BROWSER__ === "safari" || !calendarMutationStarted) throw error;
+      const interrupted = errorFromUnknown(error);
+      throw {
+        ...interrupted,
+        message: "Calendar synchronization was interrupted. Some changes may have been applied; the next sync will reconcile them.",
+        calendarMayHaveChanged: true
+      } satisfies SafeError;
+    }
+    await assertSyncIdentity(identity, calendarMutationStarted);
 
     const nextSyncAt = await resetSyncAlarm(state.settings.intervalMinutes);
     await assertSyncIdentity(identity, calendarMutationStarted);
     await patchState({
       status: "healthy",
       lastSuccessAt: nowIso,
-      lastSyncSkippedMarkers: coverage.skippedClockRows ? true : undefined,
-      ...(completeHorizon ? { fullSyncThrough: requiredFullSyncThrough } : {}),
+      // Rotating syncs read only some weeks; keep the notice for the others.
+      skippedClockWeeks: nextSkippedClockWeeks(
+        state.skippedClockWeeks, offsets.map(offset => isoWeekKey(addWeeks(baseMonday, offset))), coverage.skippedClockWeeks,
+        isoWeekKey(baseMonday), isoWeekKey(new Date(requiredFullSyncThrough))
+      ),
+      ...(completeHorizon ? { fullSyncThrough: requiredFullSyncThrough, lastCompleteSyncAt: nowIso } : {}),
       lastAttemptAt: nowIso,
       lastError: undefined,
       nextSyncAt,

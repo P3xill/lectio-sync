@@ -24,7 +24,7 @@
     "verify:safari": "npm run convert:safari && xcodebuild -project 'Safari/Lectio Sync/Lectio Sync.xcodeproj' -scheme 'Lectio Sync (macOS)' -configuration Debug -derivedDataPath .build/xcode-macos CODE_SIGNING_ALLOWED=NO build"
   },
   "dependencies": {
-    "parse5": "^8.0.0",
+    "parse5": "^8.1.1",
     "webextension-polyfill": "^0.12.0"
   },
   "devDependencies": {
