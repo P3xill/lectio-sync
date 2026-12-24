@@ -25,9 +25,10 @@ export interface ParsedSchedule {
   events: LectioEvent[];
   dates: string[];
   structuralMarkers: number;
-  /** Known undated entries without an activity ID. They are not imported, and
-   * a week containing one is not evidence that a missing lesson was removed. */
+  /** Undated row entries without an activity reference, counted but not imported. */
   untrackedMarkers: number;
+  /** A multi-clock row with no reliable interval or activity reference. */
+  skippedClockRows: boolean;
   /** The days those markers cover. Only these days are uncertain evidence. */
   uncertainDates: string[];
 }
@@ -373,6 +374,9 @@ function visibleBrickFields(node: Element): { title: string; className: string; 
 const ACTIVITY_ID_PATTERN = /absid|aftaleid|proeveholdid|aktivitetid/i;
 const EXPLICIT_RANGE_PATTERN = /\d{1,2}\/\d{1,2}-\d{4}\s+\d{1,2}:\d{2}\s+til\s+/i;
 
+const TOOLTIP_DATE = /(\d{1,2})\/(\d{1,2})-(\d{4})/g;
+const TOOLTIP_CLOCK = /(?:^|[^\d:])(\d{1,2}):(\d{2})(?![\d:])/g;
+
 type TooltipShape = "FULL" | "DATE-CLOCK" | "DATE" | "DATES" | "CLOCK" | "CLOCKS" | "NONE";
 
 /** Describe an entry's structure only. Never include its text, link or IDs. */
@@ -387,8 +391,8 @@ function entryLinkShape(node: Element): "LINK-ID" | "LINK-NOID" | "ID-ATTR" | "N
 
 function tooltipShape(tooltip: string): TooltipShape {
   if (EXPLICIT_RANGE_PATTERN.test(tooltip)) return "FULL";
-  const dates = tooltip.match(/\d{1,2}\/\d{1,2}-\d{4}/g)?.length ?? 0;
-  const clocks = tooltip.match(/(?:^|[^\d:])\d{1,2}:\d{2}(?![\d:])/g)?.length ?? 0;
+  const dates = tooltip.match(TOOLTIP_DATE)?.length ?? 0;
+  const clocks = tooltip.match(TOOLTIP_CLOCK)?.length ?? 0;
   if (dates > 1) return "DATES";
   if (clocks > 1) return "CLOCKS";
   if (dates === 1) return clocks === 1 ? "DATE-CLOCK" : "DATE";
@@ -404,27 +408,19 @@ function entryLayout(zone: "ROW" | "CELL", node: Element): string {
   return `${zone}.${kind}.${entryLinkShape(node)}.TT.${tooltipShape(entryTooltip(node))}`;
 }
 
-/** The day of a date-only heading, e.g. "24/12-2026" (an all-day marker), if valid. */
-function dateOnlyDay(tooltip: string): string | undefined {
-  const match = /(\d{1,2})\/(\d{1,2})-(\d{4})/.exec(tooltip);
-  if (!match) return undefined;
+function markerDay(match: RegExpMatchArray): string | undefined {
   const [, day, month, year] = match.map(Number) as number[];
   if (!isValidGregorianDate(year!, month!, day!)) return undefined;
   return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
-/**
- * Lectio also uses the brick class for entries in a row without a dated day
- * column. Only three observed shapes without any activity reference are known
- * markers (full interval, date and clock, date only); anything else may be a
- * real activity and stops the read.
- */
 function weekDays(week: { from: string; through: string }): string[] {
   const start = Date.parse(`${week.from}T00:00:00Z`);
   return Array.from({ length: 7 }, (_, index) => new Date(start + index * 86_400_000).toISOString().slice(0, 10));
 }
 
-function classifyUndatedEntry(node: Element, dates: Set<string>): { marker: true; days: string[] } | { marker: false; layout: string } {
+/** Only handle markers in the undated row when there is no activity reference. */
+function classifyUndatedEntry(node: Element, dates: Set<string>): { marker: true; days: string[]; ambiguous?: true } | { marker: false; layout: string } {
   const layout = entryLayout("ROW", node);
   if (!hasClass(node, "s2skemabrik") || entryLinkShape(node) !== "NO-LINK") return { marker: false, layout };
   const tooltip = entryTooltip(node);
@@ -437,21 +433,22 @@ function classifyUndatedEntry(node: Element, dates: Set<string>): { marker: true
     if (!overlapsWeek(range, week)) return { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
     return { marker: true, days: weekDays(week).filter(day => range.start < `${day}T24:00:00` && range.end > `${day}T00:00:00`) };
   }
-  if (shape !== "DATE-CLOCK" && shape !== "DATE") return { marker: false, layout };
-  // The clock is not imported. Its position (e.g. after "kl.") does not
-  // matter, but it must look like a time of day.
-  const day = dateOnlyDay(tooltip);
-  if (!day) return { marker: false, layout: `${layout}.BAD-DATE` };
-  if (shape === "DATE-CLOCK" && !hasClockOfDay(tooltip)) return { marker: false, layout: `${layout}.BAD-CLOCK` };
-  return day >= week.from && day < week.through ? { marker: true, days: [day] } : { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
-}
-
-function hasClockOfDay(tooltip: string): boolean {
-  const match = /(?:^|[^\d:])(\d{1,2}):(\d{2})(?![\d:])/.exec(tooltip);
-  if (!match) return false;
-  const hour = Number(match[1]);
-  const minute = Number(match[2]);
-  return isValidTime(hour, minute) || (hour === 24 && minute === 0);
+  if (shape !== "DATE-CLOCK" && shape !== "DATE" && shape !== "CLOCKS") return { marker: false, layout };
+  for (const match of tooltip.matchAll(TOOLTIP_CLOCK)) {
+    const hour = Number(match[1]);
+    const minute = Number(match[2]);
+    if (!isValidTime(hour, minute) && !(hour === 24 && minute === 0)) {
+      return { marker: false, layout: `${layout}.BAD-CLOCK` };
+    }
+  }
+  const match = tooltip.matchAll(TOOLTIP_DATE).next().value;
+  const day = match && markerDay(match);
+  if (match && !day) return { marker: false, layout: `${layout}.BAD-DATE` };
+  if (day && (day < week.from || day >= week.through)) return { marker: false, layout: `${layout}.OUTSIDE-WEEK` };
+  // Clocks can occur in a title or span midnight. Even a single date does
+  // not establish the interval. Protect the week without inventing an event.
+  if (shape === "CLOCKS") return { marker: true, days: weekDays(week), ambiguous: true };
+  return day ? { marker: true, days: [day] } : { marker: false, layout };
 }
 
 function layoutError(problems: string[]): LectioParserError {
@@ -610,6 +607,7 @@ export function parseLectioSchedule(
   const undatedEntries: Element[] = [];
   const problems: string[] = [];
   let untrackedMarkers = 0;
+  let skippedClockRows = false;
   const uncertainDates = new Set<string>();
   let personalForm: Element | undefined;
   let formCount = 0;
@@ -707,6 +705,7 @@ export function parseLectioSchedule(
     const result = classifyUndatedEntry(entry, dates);
     if (result.marker) {
       untrackedMarkers += 1;
+      if (result.ambiguous) skippedClockRows = true;
       for (const day of result.days) uncertainDates.add(day);
     } else problems.push(result.layout);
   }
@@ -720,5 +719,5 @@ export function parseLectioSchedule(
     }
     deduplicated.set(event.sourceId, event);
   }
-  return { events: [...deduplicated.values()], dates: [...dates], structuralMarkers, untrackedMarkers, uncertainDates: [...uncertainDates] };
+  return { events: [...deduplicated.values()], dates: [...dates], structuralMarkers, untrackedMarkers, skippedClockRows, uncertainDates: [...uncertainDates] };
 }

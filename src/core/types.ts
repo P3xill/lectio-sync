@@ -43,6 +43,7 @@ export interface ExtensionState {
   status: SyncStatus;
   lastAttemptAt?: string;
   lastSuccessAt?: string;
+  lastSyncSkippedMarkers?: true;
   fullSyncThrough?: string;
   nextSyncAt?: string;
   lastError?: SafeError;
