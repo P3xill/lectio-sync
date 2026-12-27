@@ -43,8 +43,11 @@ async function readRepair() {
     ? await enrichActivityDetails(sources, account.schoolId, fetchPage) : sources;
   const calendar = await mapConcurrent(enriched, 16, event => toCalendarEvent(event, account, state.settings));
   const desired = state.settings.cancellationMode === "remove" ? calendar.filter(event => event.lectioStatus !== "cancelled") : calendar;
-  const existing = await adapter().listManaged(state.googleCalendarId!, window);
-  if (existing.length > MAX_REPAIR_EVENTS) throw new Error("Too many calendar events to repair safely in one review.");
+  const listed = await adapter().listManaged(state.googleCalendarId!, window);
+  if (listed.length > MAX_REPAIR_EVENTS) throw new Error("Too many calendar events to repair safely in one review.");
+  // Reconciliation keeps the first matching duplicate. Use the same order
+  // for selection and the digest even if the calendar reorders its results.
+  const existing = [...listed].sort((a, b) => a.id.localeCompare(b.id));
   // Events missing from an incomplete week are neither proposed nor changed.
   const reconcilable = await verifyCalendarEvidence(account, existing, desired, coverage.coveredDates, coverage.uncertainDates,
     new Set(calendar.map(event => event.sourceId)));
@@ -70,7 +73,7 @@ async function readRepair() {
   const digest = await fingerprint({ key, settings: state.settings, window,
     reconcilableIds: reconcilable.map(event => event.id).sort(),
     desired: [...desired].sort((a,b) => a.sourceId.localeCompare(b.sourceId)),
-    existing: [...existing].sort((a,b) => a.id.localeCompare(b.id)) });
+    existing });
   const covered = new Set([...calendar.map(event => event.sourceId), ...reconcilable.map(event => event.sourceId)]);
   const protectedIds = existing.map(event => event.sourceId).filter(id => !covered.has(id));
   // The review reads every synchronized week, so the notice is recomputed for all of

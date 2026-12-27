@@ -26,15 +26,16 @@ async function safariRepair(duplicates) {
   for (let i = 0; i <= duplicates; i++) {
     events.push({ id: 'native-' + i, sourceId: lesson.sourceId, fingerprint: lesson.fingerprint, content });
   }
-  return { api: h.api, batches };
+  return { api: h.api, batches, events };
 }
 
 test('Safari repair sends 500 writes without the unchanged event and preserves native counts', async () => {
-  const { api, batches } = await safariRepair(500);
+  const { api, batches, events } = await safariRepair(500);
   const review = await api.previewCalendarRepair();
   assert.equal(review.unchanged, 1);
   assert.equal(review.changes.length, 500);
   assert.equal(batches.length, 0);
+  events.reverse(); // EventKit may list the same duplicates in a different order.
   const summary = await api.applyCalendarRepair(review.token);
   assert.equal(batches.length, 1);
   assert.equal(batches[0].length, 500);
