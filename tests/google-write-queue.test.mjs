@@ -54,3 +54,21 @@ test('A legacy Chromium string token authenticates a calendar write', async () =
   await new h.api.GoogleCalendarAdapter().apply('calendar', [{ kind: 'delete', eventId: 'old' }]);
   assert.equal(h.requests[0].headers.Authorization, 'Bearer legacy-token');
 });
+
+test('A request failure during another identity check stops that write', async () => {
+  let rejectFirst;
+  const h = fixture(bundle, {
+    setTimeout: callback => setImmediate(callback),
+    fetch: () => rejectFirst ? new Response(null, { status: 204 })
+      : new Promise((resolve, reject) => { rejectFirst = reject; })
+  });
+  let checks = 0;
+  const operations = ['a', 'b'].map(eventId => ({ kind: 'delete', eventId }));
+  await assert.rejects(new h.api.GoogleCalendarAdapter().apply('calendar', operations, async () => {
+    if (++checks === 2) {
+      rejectFirst(new Error('first write failed'));
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }), /first write failed/);
+  assert.equal(h.requests.length, 1);
+});

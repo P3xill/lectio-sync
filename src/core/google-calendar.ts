@@ -450,12 +450,17 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
     let writeSlot = Promise.resolve();
     // Pace every dispatch, including retries and conflict recovery. Only the
     // slot and identity check are serialized, so requests can overlap.
+    const assertBatchActive = () => {
+      if (failure) throw failure.reason;
+    };
     const prepareWrite = () => {
       writeSlot = writeSlot.then(async () => {
         const wait = nextWriteAt - Date.now();
         if (wait > 0) await delay(wait);
-        if (failure) throw failure.reason;
+        assertBatchActive();
         await beforeWrite?.();
+        // Another request may have failed while the identity check was pending.
+        assertBatchActive();
         nextWriteAt = Date.now() + WRITE_INTERVAL_MS;
       });
       return writeSlot;
