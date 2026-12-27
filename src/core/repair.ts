@@ -10,14 +10,14 @@ import { createLectioPageFetcher } from "./lectio-session";
 import { GoogleCalendarAdapter } from "./google-calendar";
 import { SafariCalendarAdapter } from "./safari-calendar";
 import { reconcileEvents } from "./reconcile";
-import { getState, patchState } from "./storage";
+import { getState, getStateSummary, patchState } from "./storage";
 import { acquireCalendarMaintenance, enrichActivityDetails, fetchScheduleWeek, restartMissingCounts, scheduleCoverage, uniqueLectioEvents, verifyCalendarEvidence } from "./sync-engine";
 import type { ExtensionState, ReconciliationOperation, RepairPreview, SyncSummary } from "./types";
 
 const MAX_REPAIR_EVENTS = 2_000;
 const LOOKBACK_WEEKS = 12;
 const PLAN_LIFETIME_MS = 10 * 60_000;
-let pendingPlan: { preview: RepairPreview; digest: string; expiresAt: number } | undefined;
+let pendingPlan: { token: string; digest: string; expiresAt: number } | undefined;
 
 function binding(state: ExtensionState): string {
   if (!state.lectioAccount || !hasVerifiedLectioBinding(state.lectioAccount) || !state.googleCalendarId || state.calendarReconnectRequired) {
@@ -28,7 +28,7 @@ function binding(state: ExtensionState): string {
 const adapter = () => __TARGET_BROWSER__ === "safari" ? new SafariCalendarAdapter() : new GoogleCalendarAdapter();
 
 async function readRepair() {
-  const state = await getState();
+  const state = await getStateSummary();
   const key = binding(state);
   const account = state.lectioAccount!;
   const base = getIsoWeek(new Date()).monday;
@@ -43,15 +43,15 @@ async function readRepair() {
     ? await enrichActivityDetails(sources, account.schoolId, fetchPage) : sources;
   const calendar = await mapConcurrent(enriched, 16, event => toCalendarEvent(event, account, state.settings));
   const desired = state.settings.cancellationMode === "remove" ? calendar.filter(event => event.lectioStatus !== "cancelled") : calendar;
-  const existing = await adapter().listManaged(state.googleCalendarId!, window);
-  if (existing.length > MAX_REPAIR_EVENTS) throw new Error("Too many calendar events to repair safely in one review.");
+  const listed = await adapter().listManaged(state.googleCalendarId!, window);
+  if (listed.length > MAX_REPAIR_EVENTS) throw new Error("Too many calendar events to repair safely in one review.");
+  // Reconciliation keeps the first matching duplicate. Use the same order
+  // for selection and the digest even if the calendar reorders its results.
+  const existing = [...listed].sort((a, b) => a.id.localeCompare(b.id));
   // Events missing from an incomplete week are neither proposed nor changed.
   const reconcilable = await verifyCalendarEvidence(account, existing, desired, coverage.coveredDates, coverage.uncertainDates,
     new Set(calendar.map(event => event.sourceId)));
-  // Explicit repair reviews can remove confirmed obsolete managed events now;
-  // scheduled synchronization retains its two-observation safeguard.
-  const confirmedMissing = Object.fromEntries(reconcilable.map(event => [event.sourceId, { fingerprint: event.fingerprint ?? "unknown", missingStreak: 1, lastSeenAt: new Date().toISOString() }]));
-  const reconciliation = reconcileEvents(desired, reconcilable, confirmedMissing, new Date().toISOString());
+  const reconciliation = reconcileEvents(desired, reconcilable, "reviewed-repair", new Date().toISOString());
   if (reconciliation.operations.length > MAX_REPAIR_EVENTS) throw new Error("Too many changes to repair safely in one review.");
   const byId = new Map(existing.map(event => [event.id, event]));
   const changes: RepairPreview["changes"] = [];
@@ -62,15 +62,18 @@ async function readRepair() {
       kind: operation.kind,
       title: operation.kind === "delete" ? previous?.content?.summary ?? "Untitled managed module" : operation.event.summary,
       start: operation.kind === "delete" ? calendarWallTime(previous?.content?.start) ?? "Unknown time" : operation.event.start,
-      ...(previous ? { previousTitle: previous.content?.summary ?? "Untitled managed module", previousStart: calendarWallTime(previous.content?.start) ?? "Unknown time" } : {})
+      ...(operation.kind === "update" && previous ? { previousTitle: previous.content?.summary ?? "Untitled managed module", previousStart: calendarWallTime(previous.content?.start) ?? "Unknown time" } : {})
     });
+  }
+  if (__TARGET_BROWSER__ === "safari" && changes.length > SafariCalendarAdapter.maxWrites) {
+    throw new Error(`Safari can apply at most ${SafariCalendarAdapter.maxWrites} calendar changes in one repair.`);
   }
   // A marker can disappear without changing any imported event, making a
   // previously protected deletion possible. Bind the review to eligibility too.
   const digest = await fingerprint({ key, settings: state.settings, window,
     reconcilableIds: reconcilable.map(event => event.id).sort(),
     desired: [...desired].sort((a,b) => a.sourceId.localeCompare(b.sourceId)),
-    existing: [...existing].sort((a,b) => a.id.localeCompare(b.id)) });
+    existing });
   const covered = new Set([...calendar.map(event => event.sourceId), ...reconcilable.map(event => event.sourceId)]);
   const protectedIds = existing.map(event => event.sourceId).filter(id => !covered.has(id));
   // The review reads every synchronized week, so the notice is recomputed for all of
@@ -86,13 +89,13 @@ async function performRepairPreview(): Promise<RepairPreview> {
   pendingPlan = undefined;
   try {
     const read = await readRepair();
-    if (binding(await getState()) !== read.key) throw new Error("The timetable or calendar changed. Check repairs again.");
+    if (binding(await getStateSummary()) !== read.key) throw new Error("The timetable or calendar changed. Check repairs again.");
     const preview: RepairPreview = {
       token: crypto.randomUUID(), from: read.window.timeMin, through: read.window.timeMax,
       accountLabel: personalTimetableLabel(read.state.lectioAccount),
-      changes: read.changes, unchanged: read.reconciliation.operations.filter(operation => operation.kind === "noop").length
+      changes: read.changes, unchanged: read.reconciliation.operations.length - read.changes.length
     };
-    pendingPlan = { preview, digest: read.digest, expiresAt: Date.now() + PLAN_LIFETIME_MS };
+    pendingPlan = { token: preview.token, digest: read.digest, expiresAt: Date.now() + PLAN_LIFETIME_MS };
     return preview;
   } finally { release(); }
 }
@@ -104,7 +107,7 @@ async function performRepairApply(token: string): Promise<SyncSummary> {
   let writesStarted = false;
   let writeBinding: string | undefined;
   try {
-    if (!plan || token !== plan.preview.token || Date.now() > plan.expiresAt) throw new Error("Repair review expired. Check repairs again before applying changes.");
+    if (!plan || token !== plan.token || Date.now() > plan.expiresAt) throw new Error("Repair review expired. Check repairs again before applying changes.");
     // Fresh Lectio and calendar reads catch moves, account/settings changes,
     // remote edits and browser restarts since the user reviewed the plan.
     const read = await readRepair();
@@ -127,11 +130,11 @@ async function performRepairApply(token: string): Promise<SyncSummary> {
     }
     writeBinding = read.key;
     const summary = await adapter().apply(read.state.googleCalendarId!, operations, async () => {
-      const latest = await getState();
+      const latest = await getStateSummary();
       if (binding(latest) !== read.key || JSON.stringify(latest.settings) !== JSON.stringify(read.state.settings)) throw new Error("The timetable or settings changed during repair.");
       writesStarted = true;
     });
-    if (binding(await getState()) !== read.key) throw new Error("The connected timetable changed during repair. Check the calendar again.");
+    if (binding(await getStateSummary()) !== read.key) throw new Error("The connected timetable changed during repair. Check the calendar again.");
     // Keep snapshots outside the reviewed window. Repaired entries can safely
     // start a fresh absence history during subsequent automatic checks.
     const snapshots = { ...current.sourceSnapshots };

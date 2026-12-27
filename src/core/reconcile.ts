@@ -11,7 +11,7 @@ const DELETE_AFTER_MISSING_SYNCS = 2;
 export function reconcileEvents(
   desired: CalendarEventInput[],
   existing: ManagedCalendarEvent[],
-  previousSnapshots: Record<string, SourceSnapshotState>,
+  absencePolicy: Record<string, SourceSnapshotState> | "reviewed-repair",
   nowIso: string
 ): ReconciliationResult {
   const desiredBySource = new Map(desired.map((event) => [event.sourceId, event]));
@@ -58,10 +58,13 @@ export function reconcileEvents(
     // missing-source history, but remain available above for lesson restoration.
     if (current.status === "cancelled") continue;
     if (desiredBySource.has(current.sourceId)) continue;
-    const previous = previousSnapshots[current.sourceId];
+    // A repair rechecks the exact removals approved in its preview. Scheduled
+    // syncs still need consecutive observations of each missing module.
+    const reviewed = absencePolicy === "reviewed-repair";
+    const previous = reviewed ? undefined : absencePolicy[current.sourceId];
     const missingStreak = (previous?.missingStreak ?? 0) + 1;
 
-    if (missingStreak >= DELETE_AFTER_MISSING_SYNCS) {
+    if (reviewed || missingStreak >= DELETE_AFTER_MISSING_SYNCS) {
       operations.push({ kind: "delete", eventId: current.id, sourceId: current.sourceId, expectedEtag: current.etag });
       continue;
     }
