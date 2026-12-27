@@ -2,16 +2,13 @@ import { applyCalendarRepair, previewCalendarRepair } from "./core/repair";
 import { hasVerifiedLectioBinding, isPersonalTimetableEvidence, lectioIdentity, lectioIdentityKey, sanitizeLectioDisplayName, schoolIdFromUrl } from "./core/account";
 import type { LectioIdentity } from "./core/types";
 import browser from "webextension-polyfill";
-import { sanitizeCalendarColor, sanitizeIntervalMinutes } from "./core/settings";
-import { clearState, getState, getStateSummary, patchState } from "./core/storage";
+import { clearState, getState, getStateSummary, patchState, sanitizeSettings } from "./core/storage";
 import { acquireCalendarMaintenance, ALARM_NAME, assertCalendarConnectionGeneration, cancelCalendarConnection, connectCalendar, getCalendarConnectionGeneration, runSync, scheduleNextSync, updateCalendarColor, verifyTimetableOwner } from "./core/sync-engine";
 import { GoogleCalendarAdapter } from "./core/google-calendar";
 import { SafariCalendarAdapter } from "./core/safari-calendar";
 import { toRuntimeSafeError } from "./core/runtime-error";
 import { createLectioPageFetcher, type LectioDiscoveryRequest, type LectioDiscoveryResponse } from "./core/lectio-session";
 import {
-  MAX_SYNC_HORIZON_WEEKS,
-  MIN_SYNC_HORIZON_WEEKS,
   type ExtensionState,
   type RuntimeMessage,
   type RuntimeResponse,
@@ -119,7 +116,7 @@ function currentCandidate(): LectioCandidate | undefined {
 async function offerLectioAccount(schoolId: string, identity: LectioIdentity, schoolName?: string, displayName?: string): Promise<void> {
   const generation = lectioSetupGeneration;
   const dismissed = await isSetupDismissed();
-  const state = await getState();
+  const state = await getStateSummary();
   if (generation !== lectioSetupGeneration || dismissed || setupDismissed) return;
   if (hasVerifiedLectioBinding(state.lectioAccount) && !setupRequested) return;
   displayName = sanitizeLectioDisplayName(displayName);
@@ -170,8 +167,6 @@ function parseRuntimeMessage(value: unknown): RuntimeMessage | undefined {
     case "START_LECTIO_SETUP":
     case "SYNC_NOW":
     case "CHECK_LECTIO":
-    case "OPEN_SETTINGS":
-      return { type: message.type };
     case "PREVIEW_REPAIR":
       return { type: message.type };
     case "CONFIRM_LECTIO_ACCOUNT":
@@ -277,7 +272,7 @@ async function handleMessage(message: RuntimeMessage, sender: RuntimeSender = {}
         if (pending) setupRequested = true;
         await offerLectioAccount(schoolId, identity, message.schoolName, message.displayName);
         if (pending && tabId !== undefined) await finishSetupLogin(tabId, pending);
-        return { ok: true, data: await getState() };
+        return { ok: true };
       }
       case "PREVIEW_REPAIR":
         if (lectioSenderUrl(sender)) throw new Error("Review repairs in the extension popup.");
@@ -299,7 +294,7 @@ async function handleMessage(message: RuntimeMessage, sender: RuntimeSender = {}
       case "UPDATE_SETTINGS": {
         const release = acquireCalendarMaintenance();
         try {
-          const current = await getState();
+          const current = await getStateSummary();
           const allowed = sanitizeSettings(message.settings, current.settings);
           if (
             current.googleCalendarId
@@ -335,8 +330,6 @@ async function handleMessage(message: RuntimeMessage, sender: RuntimeSender = {}
           });
         return { ok: true, data: next };
       }
-      case "OPEN_SETTINGS":
-        return { ok: true };
     }
   } catch (error) {
     return { ok: false, error: toRuntimeSafeError(error) };
@@ -443,20 +436,11 @@ async function discoverLectioAccount(tab: LectioTab | undefined, onMissingReceiv
   const schoolId = schoolIdFromUrl(tab.url);
   if (!schoolId) return false;
   const generation = lectioSetupGeneration;
+  let response: LectioDiscoveryResponse | undefined;
   try {
-    const response = await browser.tabs.sendMessage(tab.id, {
+    response = await browser.tabs.sendMessage(tab.id, {
       type: "LECTIO_DISCOVER_ACCOUNT"
-    } satisfies LectioDiscoveryRequest) as LectioDiscoveryResponse;
-    if (
-      generation !== lectioSetupGeneration
-      || !response
-      || response.url !== tab.url
-      || !lectioIdentity(response)
-      || !isPersonalTimetableEvidence(response.identityEvidence, response.url, schoolId)
-      || (response.schoolName !== undefined && (typeof response.schoolName !== "string" || response.schoolName.length > 120))
-    ) return false;
-    await offerLectioAccount(schoolId, lectioIdentity(response)!, response.schoolName, response.displayName);
-    return true;
+    } satisfies LectioDiscoveryRequest) as LectioDiscoveryResponse | undefined;
   } catch {
     // A personal schedule or home page left open before installation may not
     // have our content script yet. Never refresh a login form.
@@ -465,6 +449,13 @@ async function discoverLectioAccount(tab: LectioTab | undefined, onMissingReceiv
     }
     return false;
   }
+  if (generation !== lectioSetupGeneration || !response || response.url !== tab.url) return false;
+  const identity = lectioIdentity(response);
+  if (!identity || !isPersonalTimetableEvidence(response.identityEvidence, response.url, schoolId)
+    || (response.schoolName !== undefined && (typeof response.schoolName !== "string" || response.schoolName.length > 120))
+  ) return false;
+  await offerLectioAccount(schoolId, identity, response.schoolName, response.displayName);
+  return true;
 }
 
 async function refreshLectioConnection(includeSnapshots = true) {
@@ -570,51 +561,25 @@ async function activateLectioTab(existing?: LectioTab): Promise<LectioTab> {
 
 function lectioTabs(tabs: LectioTab[], schoolPrefix: string | undefined): LectioTab[] {
   return tabs
-    .filter((tab) => {
-      if (!tab.url) return false;
+    .flatMap(tab => {
+      if (!tab.url) return [];
+      let url: URL;
       try {
-        const url = new URL(tab.url);
-        return url.protocol === "https:" && url.hostname === "www.lectio.dk" && url.pathname.toLowerCase().startsWith("/lectio/");
+        url = new URL(tab.url);
       } catch {
-        return false;
+        return [];
       }
+      const path = url.pathname.toLowerCase();
+      if (url.protocol !== "https:" || url.hostname !== "www.lectio.dk" || !path.startsWith("/lectio/")) return [];
+      let score = 0;
+      if (schoolPrefix && path.startsWith(schoolPrefix)) score += 100;
+      if (path.endsWith("/skemany.aspx")) score += 20;
+      if (path.endsWith("/forside.aspx")) score += 10;
+      if (path.endsWith("/login_list.aspx")) score -= 50;
+      return [{ tab, score }];
     })
-    .map((tab) => ({ tab, score: lectioTabScore(tab.url, schoolPrefix) }))
     .sort((left, right) => right.score - left.score)
     .map(({ tab }) => tab);
-}
-
-function lectioTabScore(rawUrl: string | undefined, schoolPrefix: string | undefined): number {
-  if (!rawUrl) return 0;
-  try {
-    const path = new URL(rawUrl).pathname.toLowerCase();
-    let score = 1;
-    if (schoolPrefix && path.startsWith(schoolPrefix)) score += 100;
-    if (path.endsWith("/skemany.aspx")) score += 20;
-    if (path.endsWith("/forside.aspx")) score += 10;
-    if (path.endsWith("/login_list.aspx")) score -= 50;
-    return score;
-  } catch {
-    return 0;
-  }
-}
-
-function sanitizeSettings(input: Partial<SyncSettings>, current: SyncSettings): SyncSettings {
-  return {
-    intervalMinutes: sanitizeIntervalMinutes(input.intervalMinutes, current.intervalMinutes),
-    horizonWeeks: Number.isInteger(input.horizonWeeks)
-      && Number(input.horizonWeeks) >= MIN_SYNC_HORIZON_WEEKS
-      && Number(input.horizonWeeks) <= MAX_SYNC_HORIZON_WEEKS
-      ? Number(input.horizonWeeks)
-      : current.horizonWeeks,
-    calendarColor: sanitizeCalendarColor(input.calendarColor, current.calendarColor),
-    cancellationMode: input.cancellationMode === "remove" ? "remove" : input.cancellationMode === "mark" ? "mark" : current.cancellationMode,
-    includeHomework: typeof input.includeHomework === "boolean" ? input.includeHomework : current.includeHomework,
-    includeTitle: typeof input.includeTitle === "boolean" ? input.includeTitle : current.includeTitle,
-    includeDescription: typeof input.includeDescription === "boolean" ? input.includeDescription : current.includeDescription,
-    includeClass: typeof input.includeClass === "boolean" ? input.includeClass : current.includeClass,
-    includeTeacher: typeof input.includeTeacher === "boolean" ? input.includeTeacher : current.includeTeacher
-  };
 }
 
 async function connectCalendarAdapterDisconnect(): Promise<void> {

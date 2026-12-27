@@ -1,4 +1,5 @@
 import { lectioIdentity, sanitizeLectioDisplayName } from "./account";
+import { FALLBACK_MESSAGE, safeErrorCode } from "./runtime-error";
 import browser from "webextension-polyfill";
 import { MAX_SKIPPED_CLOCK_WEEKS } from "./date";
 import { sanitizeCalendarColor, sanitizeIntervalMinutes } from "./settings";
@@ -11,7 +12,7 @@ import {
   type SafeError,
   type SourceSnapshotState,
   type SyncSettings,
-  type SyncStatus
+  SYNC_STATUSES
 } from "./types";
 
 // All state reads/updates share one queue in the background context. This
@@ -32,27 +33,6 @@ const MAX_FINGERPRINT_LENGTH = 128;
 const MAX_TIMESTAMP_LENGTH = 40;
 const MAX_ERROR_LENGTH = 500;
 const LEGACY_DEFAULT_HORIZON_WEEKS = 8;
-
-const SYNC_STATUSES = new Set<SyncStatus>([
-  "not_configured",
-  "ready",
-  "syncing",
-  "healthy",
-  "lectio_expired",
-  "google_disconnected",
-  "safe_error"
-]);
-
-const SAFE_ERROR_CODES = new Set<SafeError["code"]>([
-  "LECTIO_IDENTITY_REQUIRED",
-  "LECTIO_AUTH_REQUIRED",
-  "LECTIO_UNEXPECTED_PAGE",
-  "LECTIO_NETWORK",
-  "GOOGLE_AUTH_REQUIRED",
-  "GOOGLE_API",
-  "SAFARI_CALENDAR_REQUIRED",
-  "UNKNOWN"
-]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -80,38 +60,29 @@ function validTimestamp(value: unknown): string | undefined {
     : undefined;
 }
 
-function sanitizeSettings(value: unknown): SyncSettings {
+export function sanitizeSettings(value: unknown, current: SyncSettings): SyncSettings {
   const input = isRecord(value) ? value : {};
-  const storedHorizon = Number.isInteger(input.horizonWeeks)
-    && Number(input.horizonWeeks) >= MIN_SYNC_HORIZON_WEEKS
-    && Number(input.horizonWeeks) <= MAX_SYNC_HORIZON_WEEKS
-    ? Number(input.horizonWeeks)
-    : DEFAULT_STATE.settings.horizonWeeks;
   return {
-    intervalMinutes: sanitizeIntervalMinutes(input.intervalMinutes, DEFAULT_STATE.settings.intervalMinutes),
-    horizonWeeks: storedHorizon === LEGACY_DEFAULT_HORIZON_WEEKS
-      ? MAX_SYNC_HORIZON_WEEKS
-      : storedHorizon,
-    calendarColor: sanitizeCalendarColor(input.calendarColor, DEFAULT_STATE.settings.calendarColor),
-    cancellationMode: input.cancellationMode === "mark" || input.cancellationMode === "remove"
-      ? input.cancellationMode
-      : DEFAULT_STATE.settings.cancellationMode,
-    includeHomework: typeof input.includeHomework === "boolean"
-      ? input.includeHomework
-      : DEFAULT_STATE.settings.includeHomework,
-    includeTitle: typeof input.includeTitle === "boolean"
-      ? input.includeTitle
-      : DEFAULT_STATE.settings.includeTitle,
-    includeDescription: typeof input.includeDescription === "boolean"
-      ? input.includeDescription
-      : DEFAULT_STATE.settings.includeDescription,
-    includeClass: typeof input.includeClass === "boolean"
-      ? input.includeClass
-      : DEFAULT_STATE.settings.includeClass,
-    includeTeacher: typeof input.includeTeacher === "boolean"
-      ? input.includeTeacher
-      : DEFAULT_STATE.settings.includeTeacher
+    intervalMinutes: sanitizeIntervalMinutes(input.intervalMinutes, current.intervalMinutes),
+    horizonWeeks: Number.isInteger(input.horizonWeeks)
+      && Number(input.horizonWeeks) >= MIN_SYNC_HORIZON_WEEKS
+      && Number(input.horizonWeeks) <= MAX_SYNC_HORIZON_WEEKS
+      ? Number(input.horizonWeeks)
+      : current.horizonWeeks,
+    calendarColor: sanitizeCalendarColor(input.calendarColor, current.calendarColor),
+    cancellationMode: input.cancellationMode === "remove" ? "remove" : input.cancellationMode === "mark" ? "mark" : current.cancellationMode,
+    includeHomework: typeof input.includeHomework === "boolean" ? input.includeHomework : current.includeHomework,
+    includeTitle: typeof input.includeTitle === "boolean" ? input.includeTitle : current.includeTitle,
+    includeDescription: typeof input.includeDescription === "boolean" ? input.includeDescription : current.includeDescription,
+    includeClass: typeof input.includeClass === "boolean" ? input.includeClass : current.includeClass,
+    includeTeacher: typeof input.includeTeacher === "boolean" ? input.includeTeacher : current.includeTeacher
   };
+}
+
+function storedSettings(value: unknown): SyncSettings {
+  const settings = sanitizeSettings(value, DEFAULT_STATE.settings);
+  if (settings.horizonWeeks === LEGACY_DEFAULT_HORIZON_WEEKS) settings.horizonWeeks = MAX_SYNC_HORIZON_WEEKS;
+  return settings;
 }
 
 function sanitizeLectioAccount(value: unknown, fallbackConnectedAt?: string): LectioAccount | undefined {
@@ -139,14 +110,11 @@ function sanitizeLectioAccount(value: unknown, fallbackConnectedAt?: string): Le
 
 function sanitizeLastError(value: unknown, fallbackOccurredAt?: string): SafeError | undefined {
   if (!isRecord(value)) return undefined;
-  const code = typeof value.code === "string" && SAFE_ERROR_CODES.has(value.code as SafeError["code"])
-    ? value.code as SafeError["code"]
-    : "UNKNOWN";
   const message = boundedString(value.message, MAX_ERROR_LENGTH)
-    ?? "The action could not be completed safely.";
+    ?? FALLBACK_MESSAGE;
   const technicalDetail = boundedString(value.technicalDetail, MAX_ERROR_LENGTH);
   return {
-    code,
+    code: safeErrorCode(value.code),
     message,
     occurredAt: validTimestamp(value.occurredAt)
       ?? fallbackOccurredAt
@@ -225,9 +193,7 @@ function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceS
   const nextSyncAt = validTimestamp(stored.nextSyncAt);
   const googleCalendarId = boundedIdentifier(stored.googleCalendarId, MAX_IDENTIFIER_LENGTH);
   const googleCalendarName = boundedString(stored.googleCalendarName, 120);
-  const status = typeof stored.status === "string" && SYNC_STATUSES.has(stored.status as SyncStatus)
-    ? stored.status as SyncStatus
-    : DEFAULT_STATE.status;
+  const status = SYNC_STATUSES.find(status => status === stored.status) ?? DEFAULT_STATE.status;
   const rotationCursor = Number.isSafeInteger(stored.rotationCursor)
     && Number(stored.rotationCursor) >= 0
     && Number(stored.rotationCursor) < Number.MAX_SAFE_INTEGER
@@ -240,7 +206,7 @@ function sanitizeState(value: unknown, trustedSnapshots?: Record<string, SourceS
   return {
     status,
     rotationCursor,
-    settings: sanitizeSettings(stored.settings),
+    settings: storedSettings(stored.settings),
     sourceSnapshots: trustedSnapshots ?? sanitizeSnapshots(stored.sourceSnapshots),
     ...(lectioAccount ? { lectioAccount } : {}),
     ...(googleCalendarId ? { googleCalendarId } : {}),
@@ -281,10 +247,6 @@ export function getState(): Promise<ExtensionState> {
 /** Popup/identity checks never use reconciliation snapshots. */
 export function getStateSummary(): Promise<ExtensionState> {
   return withStateQueue(() => readState(false));
-}
-
-export async function setState(state: ExtensionState): Promise<void> {
-  await withStateQueue(() => browser.storage.local.set({ [STATE_KEY]: sanitizeState(state) }));
 }
 
 /** `patch` may be computed from the current state inside the state queue. */

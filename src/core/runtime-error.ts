@@ -1,17 +1,10 @@
-import type { SafeError } from "./types";
+import { SAFE_ERROR_CODES, type SafeError } from "./types";
 
-const SAFE_ERROR_CODES = new Set<SafeError["code"]>([
-  "LECTIO_IDENTITY_REQUIRED",
-  "LECTIO_AUTH_REQUIRED",
-  "LECTIO_UNEXPECTED_PAGE",
-  "LECTIO_NETWORK",
-  "GOOGLE_AUTH_REQUIRED",
-  "GOOGLE_API",
-  "SAFARI_CALENDAR_REQUIRED",
-  "UNKNOWN"
-]);
+export const FALLBACK_MESSAGE = "The action could not be completed safely.";
 
-const FALLBACK_MESSAGE = "The action could not be completed safely.";
+export function safeErrorCode(value: unknown): SafeError["code"] {
+  return SAFE_ERROR_CODES.find(code => code === value) ?? "UNKNOWN";
+}
 
 export function toRuntimeSafeError(error: unknown): SafeError {
   if (typeof error !== "object" || error === null) {
@@ -19,16 +12,13 @@ export function toRuntimeSafeError(error: unknown): SafeError {
   }
 
   const record = error as Record<string, unknown>;
-  const code = typeof record.code === "string" && SAFE_ERROR_CODES.has(record.code as SafeError["code"])
-    ? record.code as SafeError["code"]
-    : "UNKNOWN";
   const occurredAt = typeof record.occurredAt === "string"
     && record.occurredAt.length <= 40
     && Number.isFinite(Date.parse(record.occurredAt))
     ? record.occurredAt
     : new Date().toISOString();
   const result: SafeError = {
-    code,
+    code: safeErrorCode(record.code),
     message: typeof record.message === "string" && record.message.length > 0
       ? record.message.slice(0, 500)
       : FALLBACK_MESSAGE,
