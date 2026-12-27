@@ -21,6 +21,9 @@ function calendarBridgeError(message?: string): Error {
 }
 
 export class SafariCalendarAdapter implements CalendarAdapter {
+  // SafariWebExtensionHandler.maximumOperations applies to one EventKit commit.
+  static readonly maxWrites = 500;
+
   private async send<T>(type: string, payload: Record<string, unknown> = {}): Promise<T> {
     const response = await browser.runtime.sendNativeMessage("dk.lectiosync.extension", { type, ...payload }) as NativeResponse<T>;
     if (!response?.ok || response.data === undefined) {
@@ -29,7 +32,7 @@ export class SafariCalendarAdapter implements CalendarAdapter {
     return response.data;
   }
 
-  ensureConnected(interactive: boolean, currentCalendarId?: string, calendarColor?: string, owner?: string): Promise<{ calendarId: string; calendarName: string }> {
+  ensureConnected(interactive: boolean, currentCalendarId?: string, calendarColor?: string, owner?: string): Promise<CalendarConnection> {
     const generation = connectionGeneration;
     const key = JSON.stringify([generation, interactive, currentCalendarId, calendarColor, owner]);
     const pending = pendingConnections.get(key);
@@ -59,14 +62,16 @@ export class SafariCalendarAdapter implements CalendarAdapter {
   }
 
   async apply(calendarId: string, operations: ReconciliationOperation[], beforeWrite?: () => Promise<void>): Promise<SyncSummary> {
-    if (operations.every((operation) => operation.kind === "noop")) {
-      return Promise.resolve({
+    const writes = operations.filter(operation => operation.kind !== "noop");
+    if (writes.length === 0) {
+      return {
         inserted: 0, updated: 0, deleted: 0, unchanged: operations.length,
         fetched: operations.length, completedAt: new Date().toISOString()
-      });
+      };
     }
     await beforeWrite?.();
-    return this.send("APPLY_OPERATIONS", { calendarId, operations });
+    const result = await this.send<SyncSummary>("APPLY_OPERATIONS", { calendarId, operations: writes });
+    return { ...result, fetched: operations.length, unchanged: result.unchanged + (operations.length - writes.length) };
   }
 
   async disconnect(): Promise<void> {
