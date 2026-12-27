@@ -114,6 +114,7 @@ async function send<T = unknown>(message: RuntimeMessage): Promise<T> {
   if (isPreview()) {
     await new Promise((resolve) => setTimeout(resolve, 250));
     if (message.type === "GET_POPUP_STATE") return previewState() as T;
+    if (message.type === "PREVIEW_REPAIR") throw new Error("Kalenderrettelser kræver den installerede udvidelse.");
     if (message.type === "START_LECTIO_SETUP") return state as T;
     if (message.type === "UPDATE_SETTINGS") {
       state = { ...state, settings: { ...state.settings, ...message.settings } };
@@ -303,18 +304,18 @@ function settingsButton(): HTMLElement {
   return node("div", { className: "under" }, button);
 }
 
-async function syncCalendar(): Promise<void> {
+async function runAndRefresh(type: "SYNC_NOW" | "CONNECT_GOOGLE" = "SYNC_NOW"): Promise<void> {
   try {
-    await send({ type: "SYNC_NOW" });
+    await send({ type });
   } finally {
-    state = await send<ExtensionState>({ type: "GET_POPUP_STATE" });
+    state = await send<PopupState>({ type: "GET_POPUP_STATE" });
   }
 }
 
 function connectionView(ready: boolean): HTMLElement {
   const syncing = ready && (busy || state.status === "syncing");
   const action = actionButton(syncing ? "Synkroniserer…" : ready ? "Synkroniser mit skema →" : `${connectCalendarLabel} →`, "primary", async () => {
-    if (ready) await syncCalendar();
+    if (ready) await runAndRefresh();
     else state = await send<PopupState>({ type: "CONNECT_GOOGLE" });
   });
   action.disabled = busy || syncing;
@@ -337,7 +338,7 @@ function healthyView(): HTMLElement {
   if (state.status === "ready" || !state.lastSuccessAt) return connectionView(true);
   const syncing = state.status === "syncing" || busy;
   const skippedNotice = skippedClockWeeksNotice(state.skippedClockWeeks, state.settings.horizonWeeks);
-  const syncAction = actionButton(syncing ? "Synkroniserer…" : "Synkroniser nu", "primary", syncCalendar);
+  const syncAction = actionButton(syncing ? "Synkroniserer…" : "Synkroniser nu", "primary", runAndRefresh);
   syncAction.disabled = syncing;
   return node("div", { className: "popup-shell" }, header(), node("main", { className: "content success-content" },
     node("div", { className: "success-mark", text: "✓", attrs: { "aria-hidden": "true" } }),
@@ -358,13 +359,12 @@ function recoveryView(expired: boolean): HTMLElement {
     async () => {
       if (expired) state = await send<PopupState>({ type: "START_LECTIO_SETUP" });
       else if (googleDisconnected) state = await send<PopupState>({ type: "CONNECT_GOOGLE" });
-      else await syncCalendar();
+      else await runAndRefresh();
     }
   );
   const secondary = actionButton(expired ? "Tjek forbindelsen" : "Vis detaljer", "secondary", async () => {
     if (expired) {
-      await send({ type: "CHECK_LECTIO" });
-      state = await send<PopupState>({ type: "GET_POPUP_STATE" });
+      await runAndRefresh();
     } else {
       openSubView("details", detailsActionFocusSelector);
     }
@@ -549,10 +549,8 @@ function detailsView(): HTMLElement {
     ),
     actionButton(error?.code === "GOOGLE_AUTH_REQUIRED" ? `Forbind ${calendarStatusLabel} igen` : "Prøv igen", "primary", async () => {
       try {
-        if (error?.code === "GOOGLE_AUTH_REQUIRED") await send({ type: "CONNECT_GOOGLE" });
-        else await send({ type: "SYNC_NOW" });
+        await runAndRefresh(error?.code === "GOOGLE_AUTH_REQUIRED" ? "CONNECT_GOOGLE" : "SYNC_NOW");
       } finally {
-        state = await send<ExtensionState>({ type: "GET_POPUP_STATE" });
         setView("main");
       }
     }),

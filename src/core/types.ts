@@ -1,11 +1,9 @@
-export type SyncStatus =
-  | "not_configured"
-  | "ready"
-  | "syncing"
-  | "healthy"
-  | "lectio_expired"
-  | "google_disconnected"
-  | "safe_error";
+import { DEFAULT_CALENDAR_COLOR } from "./settings";
+
+export const SYNC_STATUSES = [
+  "not_configured", "ready", "syncing", "healthy", "lectio_expired", "google_disconnected", "safe_error"
+] as const;
+export type SyncStatus = typeof SYNC_STATUSES[number];
 
 export type CancellationMode = "mark" | "remove";
 
@@ -55,16 +53,13 @@ export interface ExtensionState {
   sourceSnapshots: Record<string, SourceSnapshotState>;
 }
 
+export const SAFE_ERROR_CODES = [
+  "LECTIO_IDENTITY_REQUIRED", "LECTIO_AUTH_REQUIRED", "LECTIO_UNEXPECTED_PAGE", "LECTIO_NETWORK",
+  "GOOGLE_AUTH_REQUIRED", "GOOGLE_API", "SAFARI_CALENDAR_REQUIRED", "UNKNOWN"
+] as const;
+
 export interface SafeError {
-  code:
-    | "LECTIO_IDENTITY_REQUIRED"
-    | "LECTIO_AUTH_REQUIRED"
-    | "LECTIO_UNEXPECTED_PAGE"
-    | "LECTIO_NETWORK"
-    | "GOOGLE_AUTH_REQUIRED"
-    | "GOOGLE_API"
-    | "SAFARI_CALENDAR_REQUIRED"
-    | "UNKNOWN";
+  code: typeof SAFE_ERROR_CODES[number];
   message: string;
   occurredAt: string;
   technicalDetail?: string;
@@ -191,8 +186,7 @@ export type RuntimeMessage =
   | { type: "SYNC_NOW" }
   | { type: "CHECK_LECTIO" }
   | { type: "UPDATE_SETTINGS"; settings: Partial<SyncSettings> }
-  | { type: "DISCONNECT"; target: "lectio" | "google" | "all" }
-  | { type: "OPEN_SETTINGS" };
+  | { type: "DISCONNECT"; target: "lectio" | "google" | "all" };
 
 export interface RuntimeResponse<T = unknown> {
   ok: boolean;
@@ -203,7 +197,7 @@ export interface RuntimeResponse<T = unknown> {
 export const DEFAULT_SETTINGS: SyncSettings = {
   intervalMinutes: 10,
   horizonWeeks: MAX_SYNC_HORIZON_WEEKS,
-  calendarColor: "#007AFF",
+  calendarColor: DEFAULT_CALENDAR_COLOR,
   cancellationMode: "mark",
   includeHomework: false,
   includeTitle: true,
