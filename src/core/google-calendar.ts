@@ -1,3 +1,4 @@
+import { COPENHAGEN_TIME_ZONE } from "./date";
 import browser from "webextension-polyfill";
 import type { CalendarAdapter, CalendarWindow } from "./calendar-adapter";
 import { toGoogleResource } from "./calendar-adapter";
@@ -352,7 +353,7 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
 
     const calendar = await this.request<{ id: string }>("/calendars?fields=id", {
       method: "POST",
-      body: JSON.stringify({ summary: "Lectio", timeZone: "Europe/Copenhagen" })
+      body: JSON.stringify({ summary: "Lectio", timeZone: COPENHAGEN_TIME_ZONE })
     }, interactive);
     // Persist ownership before optional colour writes: a failed PATCH must not
     // cause the next connection attempt to POST another calendar.
@@ -373,12 +374,12 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
   }
 
   async setColor(calendarId: string, calendarColor: string): Promise<void> {
+    if (!/^#[0-9A-Fa-f]{6}$/.test(calendarColor)) {
+      throw new GoogleApiError(400, "The calendar colour was invalid.");
+    }
     const red = Number.parseInt(calendarColor.slice(1, 3), 16);
     const green = Number.parseInt(calendarColor.slice(3, 5), 16);
     const blue = Number.parseInt(calendarColor.slice(5, 7), 16);
-    if (!/^#[0-9A-Fa-f]{6}$/.test(calendarColor) || [red, green, blue].some(Number.isNaN)) {
-      throw new GoogleApiError(400, "The calendar colour was invalid.");
-    }
     const foregroundColor = (red * 299 + green * 587 + blue * 114) / 1_000 >= 150
       ? "#000000"
       : "#FFFFFF";
@@ -435,23 +436,29 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
   }
 
   async apply(calendarId: string, operations: ReconciliationOperation[], beforeWrite?: () => Promise<void>): Promise<SyncSummary> {
-    const summary: SyncSummary = {
+    const summary = {
       inserted: 0,
       updated: 0,
       deleted: 0,
       unchanged: 0,
-      fetched: operations.length,
-      completedAt: new Date().toISOString()
+      fetched: operations.length
     };
 
     let cursor = 0;
-    let failure: unknown;
-    let nextWriteAt = Date.now();
-    const waitForWriteSlot = async () => {
-      const now = Date.now();
-      const scheduledAt = Math.max(now, nextWriteAt);
-      nextWriteAt = scheduledAt + WRITE_INTERVAL_MS;
-      if (scheduledAt > now) await delay(scheduledAt - now);
+    let failure: { reason: unknown } | undefined;
+    let nextWriteAt = 0;
+    let writeSlot = Promise.resolve();
+    // Pace every dispatch, including retries and conflict recovery. Only the
+    // slot and identity check are serialized, so requests can overlap.
+    const prepareWrite = () => {
+      writeSlot = writeSlot.then(async () => {
+        const wait = nextWriteAt - Date.now();
+        if (wait > 0) await delay(wait);
+        if (failure) throw failure.reason;
+        await beforeWrite?.();
+        nextWriteAt = Date.now() + WRITE_INTERVAL_MS;
+      });
+      return writeSlot;
     };
     const workerCount = Math.min(3, operations.length);
     await Promise.all(Array.from({ length: workerCount }, async () => {
@@ -460,13 +467,14 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
         try {
           if (operation.kind === "noop") {
             summary.unchanged += 1;
-          } else if (operation.kind === "insert") {
-            await waitForWriteSlot();
+            continue;
+          }
+          if (operation.kind === "insert") {
             try {
               await this.request(`/calendars/${encodeURIComponent(calendarId)}/events?fields=id`, {
                 method: "POST",
                 body: JSON.stringify(toGoogleResource(operation.event))
-              }, false, beforeWrite);
+              }, false, prepareWrite);
               summary.inserted += 1;
             } catch (error) {
               if (!(error instanceof GoogleApiError) || error.status !== 409) throw error;
@@ -480,20 +488,18 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
               if (!deletedOwnId && !managedOwnSource) {
                 throw new GoogleApiError(409, "An existing calendar event has the same identifier but is not this managed Lectio module. It was left untouched.");
               }
-              await this.update(calendarId, operation.event.id, operation.event, current.etag, beforeWrite);
+              await this.update(calendarId, operation.event.id, operation.event, current.etag, prepareWrite);
               summary.updated += 1;
             }
           } else if (operation.kind === "update") {
-            await waitForWriteSlot();
-            await this.update(calendarId, operation.eventId, operation.event, operation.expectedEtag, beforeWrite);
+            await this.update(calendarId, operation.eventId, operation.event, operation.expectedEtag, prepareWrite);
             summary.updated += 1;
           } else {
-            await waitForWriteSlot();
             try {
               await this.request(`/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(operation.eventId)}`, {
                 method: "DELETE",
                 ...(operation.expectedEtag ? { headers: { "If-Match": operation.expectedEtag } } : {})
-              }, false, beforeWrite);
+              }, false, prepareWrite);
             } catch (error) {
               // Another sync or the user may have deleted it since listing.
               // Google's 410 on DELETE means the desired state is already met.
@@ -502,13 +508,12 @@ export class GoogleCalendarAdapter implements CalendarAdapter {
             summary.deleted += 1;
           }
         } catch (error) {
-          failure ??= error;
+          failure ??= { reason: error };
         }
       }
     }));
-    if (failure !== undefined) throw failure;
-    summary.completedAt = new Date().toISOString();
-    return summary;
+    if (failure) throw failure.reason;
+    return { ...summary, completedAt: new Date().toISOString() };
   }
 
   private async update(calendarId: string, eventId: string, event: CalendarEventInput, expectedEtag?: string, beforeWrite?: () => Promise<void>): Promise<void> {

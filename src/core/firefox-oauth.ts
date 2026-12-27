@@ -9,7 +9,7 @@ const EXPIRY_SKEW_MS = 60_000;
 const DESKTOP_CLIENT_ID_PATTERN = /^\d{6,}-[a-z0-9_-]+\.apps\.googleusercontent\.com$/iu;
 
 interface TokenResponse {
-  access_token?: string;
+  access_token: string;
   expires_in?: number;
   refresh_token?: string;
   scope?: string;
@@ -43,7 +43,7 @@ function base64Url(bytes: Uint8Array): string {
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/u, "");
 }
 
-function randomBase64Url(byteLength = 32): string {
+function randomBase64Url(byteLength: number): string {
   return base64Url(crypto.getRandomValues(new Uint8Array(byteLength)));
 }
 
@@ -68,7 +68,6 @@ async function readRefreshToken(): Promise<string | undefined> {
 }
 
 async function storeRefreshToken(token: string, epoch: number): Promise<void> {
-  assertCurrentAuthorizationEpoch(epoch);
   await browser.storage.local.set({ [REFRESH_TOKEN_KEY]: token });
   if (epoch !== authorizationEpoch) {
     await browser.storage.local.remove(REFRESH_TOKEN_KEY);
@@ -89,17 +88,16 @@ async function tokenEndpoint(params: URLSearchParams): Promise<TokenResponse> {
     cache: "no-store",
     referrerPolicy: "no-referrer"
   });
-  const body = await response.json().catch(() => ({})) as TokenResponse;
+  const body = await response.json().catch(() => ({})) as Partial<TokenResponse>;
   if (!response.ok || !body.access_token) {
     const detail = body.error_description || body.error || `Google OAuth returned ${response.status}.`;
     throw new Error(detail.slice(0, 300));
   }
-  return body;
+  return { ...body, access_token: body.access_token };
 }
 
 function cacheToken(response: TokenResponse, epoch: number): string {
   assertCurrentAuthorizationEpoch(epoch);
-  if (!response.access_token) throw new Error("Google OAuth did not return an access token.");
   const granted = new Set((response.scope ?? GOOGLE_CALENDAR_SCOPE).split(/\s+/u));
   if (!granted.has(GOOGLE_CALENDAR_SCOPE)) {
     throw new Error("Google Calendar permission was not granted.");
@@ -236,5 +234,3 @@ export async function disconnectFirefoxGoogle(): Promise<void> {
     referrerPolicy: "no-referrer"
   }).catch(() => undefined);
 }
-
-export const FIREFOX_OAUTH_STORAGE_KEY = REFRESH_TOKEN_KEY;

@@ -1,4 +1,4 @@
-import { formatCopenhagenDateTime } from "./date";
+import { COPENHAGEN_TIME_ZONE, formatCopenhagenDateTime } from "./date";
 import type { CalendarContent, CalendarEventInput } from "./types";
 
 export function calendarWallTime(value: CalendarContent["start"]): string | undefined {
@@ -8,7 +8,7 @@ export function calendarWallTime(value: CalendarContent["start"]): string | unde
     const date = new Date(raw);
     return Number.isFinite(date.getTime()) ? formatCopenhagenDateTime(date) : undefined;
   }
-  if (value.timeZone === "Europe/Copenhagen" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.0+)?$/.test(raw)) return raw.slice(0, 19);
+  if (value.timeZone === COPENHAGEN_TIME_ZONE && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.0+)?$/.test(raw)) return raw.slice(0, 19);
   return undefined;
 }
 
