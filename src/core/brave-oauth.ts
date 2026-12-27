@@ -66,7 +66,6 @@ export function braveRedirectUrl(): string {
 }
 
 async function authorize(interactive: boolean, epoch: number): Promise<string> {
-  assertCurrentAuthorization(epoch);
   if (!isValidBraveWebClientId(__GOOGLE_BRAVE_OAUTH_CLIENT_ID__)) {
     throw new Error("Brave Google OAuth is not configured with a valid Web application client ID.");
   }
@@ -164,5 +163,3 @@ export async function disconnectBraveGoogle(): Promise<void> {
     referrerPolicy: "no-referrer"
   }).catch(() => undefined);
 }
-
-export const BRAVE_GOOGLE_CALENDAR_SCOPE = GOOGLE_CALENDAR_SCOPE;

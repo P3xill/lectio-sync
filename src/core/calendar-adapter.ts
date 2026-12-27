@@ -1,3 +1,4 @@
+import { COPENHAGEN_TIME_ZONE } from "./date";
 import type {
   CalendarEventInput,
   ManagedCalendarEvent,
@@ -24,8 +25,8 @@ export function toGoogleResource(event: CalendarEventInput): Record<string, unkn
     summary: event.summary,
     description: event.description,
     location: event.location,
-    start: { dateTime: event.start, timeZone: "Europe/Copenhagen" },
-    end: { dateTime: event.end, timeZone: "Europe/Copenhagen" },
+    start: { dateTime: event.start, timeZone: COPENHAGEN_TIME_ZONE },
+    end: { dateTime: event.end, timeZone: COPENHAGEN_TIME_ZONE },
     colorId: event.colorId,
     transparency: event.transparency,
     extendedProperties: {
