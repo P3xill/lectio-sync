@@ -1,3 +1,4 @@
+import { isCalendarWrite, eventRequest } from './helpers/verified-server.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { compileFixture, fixture, STATE_KEY, schedule, activity } from './helpers/performance-fixture.mjs';
@@ -44,14 +45,10 @@ for (const target of ['chrome', 'firefox']) {
     assert.equal(h.events.length, 1);
     assert.equal(h.data[STATE_KEY].lastSuccessAt, undefined);
     assert.deepEqual(h.data[STATE_KEY].sourceSnapshots, {});
-    const restarted = create(target, { fetch: async (url, init) => {
-      const basic = oauth(url) ?? lectio(url);
-      if (basic) return basic;
-      assert.ok(!['POST', 'PUT', 'DELETE'].includes(init.method), 'restart must read existing event instead of writing another');
-      return Response.json({ items: h.events });
-    } });
+    const restarted = create(target, { fetch: async url => oauth(url) ?? lectio(url) ?? Response.json({ items: h.events }) });
     restarted.data[STATE_KEY] = structuredClone(h.data[STATE_KEY]);
     const result = await restarted.api.runSync(true);
+    assert.equal(restarted.requests.some(isCalendarWrite), false);
     assert.equal(result.inserted, 0);
     assert.equal(result.unchanged, 1);
     assert.equal(restarted.data[STATE_KEY].status, 'healthy');
@@ -63,7 +60,7 @@ for (const target of ['chrome', 'firefox']) {
     await assert.rejects(h.api.runSync(true), error => error.code === 'GOOGLE_API');
     assert.equal(h.data[ownershipKey], 'calendar');
     assert.equal(h.data[STATE_KEY].googleCalendarId, 'calendar');
-    assert.equal(h.requests.some(r => ['POST', 'PUT', 'PATCH', 'DELETE'].includes(r.method) && r.url.includes('/calendar/v3/')), false);
+    assert.equal(h.requests.some(isCalendarWrite), false);
   });
 
   test(`${target}: temporary rate limiting retries with bounded backoff and then succeeds`, async () => {
@@ -85,7 +82,7 @@ for (const target of ['chrome', 'firefox']) {
     assert.equal(attempts, 4);
     assert.deepEqual(delays, [350, 700, 1400]);
     assert.equal(h.data[ownershipKey], 'calendar');
-    assert.equal(h.requests.some(r => r.method === 'POST' && r.url.includes('/calendar/v3/')), false);
+    assert.equal(h.requests.some(isCalendarWrite), false);
   });
 
   test(`${target}: failure on a later Google results page prevents every write and preserves sync history`, async () => {
@@ -98,9 +95,10 @@ for (const target of ['chrome', 'firefox']) {
       if (parsed.searchParams.has('pageToken')) throw new TypeError('Network lost on results page 2');
       return Response.json({ items: [], nextPageToken: 'page-2' });
     } });
-    await assert.rejects(h.api.runSync(true));
+    await assert.rejects(h.api.runSync(true), { technicalDetail: /Network lost on results page 2/ });
+    assert.deepEqual(h.requests.map(r => new URL(r.url).searchParams.get('pageToken')).filter(t => t !== null), ['page-2']);
     assert.deepEqual(h.data[STATE_KEY].sourceSnapshots, history);
-    assert.equal(h.requests.some(r => ['POST', 'PUT', 'PATCH', 'DELETE'].includes(r.method) && r.url.includes('/calendar/v3/')), false);
+    assert.equal(h.requests.some(isCalendarWrite), false);
     assert.equal(h.data[ownershipKey], 'calendar');
   });
 
@@ -113,7 +111,7 @@ for (const target of ['chrome', 'firefox']) {
     denied = false;
     await new h.api.GoogleCalendarAdapter().useExistingCalendar('recover@group.calendar.google.com', false);
     assert.equal(h.data[ownershipKey], 'recover@group.calendar.google.com');
-    assert.equal(h.requests.some(r => r.method === 'POST' && r.url.includes('/calendar/v3/')), false);
+    assert.equal(h.requests.some(isCalendarWrite), false);
   });
 }
 
@@ -146,14 +144,7 @@ for (const target of ['chrome', 'firefox']) {
         Object.defineProperty(response, 'url', { value: url });
         return response;
       }
-      if (init.method === 'POST') {
-        const resource = JSON.parse(init.body); events.push(resource); return Response.json({ id: resource.id });
-      }
-      if (init.method === 'DELETE') {
-        events.splice(events.findIndex(e => e.id === new URL(url).pathname.split('/').at(-1)), 1);
-        return new Response(null, { status: 204 });
-      }
-      return Response.json({ items: events });
+      return eventRequest(events, url, init);
     } });
     await h.api.runSync(true);
     assert.equal(h.events.length, 1);
@@ -187,19 +178,16 @@ for (const target of ['chrome', 'firefox']) {
         Object.defineProperty(response, 'url', { value: url });
         return response;
       }
-      if (init.method === 'POST') {
-        const resource = JSON.parse(init.body); events.push(resource); return Response.json({ id: resource.id });
-      }
-      if (init.method === 'PUT') {
-        const resource = JSON.parse(init.body); events[0] = resource; return Response.json({ id: resource.id });
-      }
-      return Response.json({ items: events });
+      return eventRequest(events, url, init);
     } });
     await h.api.runSync(true);
     const id = h.events[0].id;
+    const untouched = { id: 'private', summary: 'Work' };
+    h.events.push(structuredClone(untouched));
     cancelled = true;
     assert.equal((await h.api.runSync(true)).updated, 1);
-    assert.equal(h.events.length, 1);
+    assert.equal(h.events.length, 2);
+    assert.deepEqual(h.events[1], untouched);
     assert.equal(h.events[0].id, id);
     assert.match(h.events[0].summary, /^AFLYST/);
     assert.equal(h.events[0].colorId, '11');
@@ -210,6 +198,7 @@ for (const target of ['chrome', 'firefox']) {
     assert.doesNotMatch(h.events[0].summary, /^AFLYST/);
     assert.equal(h.events[0].transparency, 'opaque');
     assert.ok(h.events[0].colorId == null);
-    assert.equal(h.requests.filter(r => r.method === 'POST' && r.url.includes('/calendar/v3/')).length, 1);
+    assert.deepEqual(h.events[1], untouched);
+    assert.deepEqual(h.requests.filter(isCalendarWrite).map(r => r.method), ['POST', 'PUT', 'PUT']);
   });
 }

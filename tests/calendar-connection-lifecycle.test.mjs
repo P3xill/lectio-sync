@@ -15,12 +15,13 @@ function deferred() {
   return { promise, resolve, reject };
 }
 function harness(target) {
-  let calls = 0;
+  let started = deferred();
   const attempts = [];
   function start(details = {}) {
-    calls++;
     const attempt = { ...deferred(), details };
     attempts.push(attempt);
+    started.resolve();
+    started = deferred();
     return attempt.promise;
   }
   const h = fixture(bundles[target], {
@@ -50,33 +51,38 @@ function harness(target) {
       attempt.resolve(target === 'brave' ? `https://fixture.chromiumapp.org/#${params}` : `${url.searchParams.get('redirect_uri')}?${params}`);
     }
   }
-  return { ...h, attempts, finish, get calls() { return calls; } };
-}
-async function waitForLogin(h) {
-  for (let i = 0; i < 50 && !h.calls; i++) await new Promise(resolve => setTimeout(resolve, 2));
-  assert.equal(h.calls, 1, 'Exactly one browser login/permission request must start');
+  async function waitForLogin(count = 1) {
+    if (attempts.length < count) await started.promise;
+    assert.equal(attempts.length, count);
+  }
+  function assertReady() {
+    assert.equal(h.data[STATE_KEY].status, 'ready');
+    assert.equal(h.data[STATE_KEY].googleCalendarId, 'calendar');
+  }
+  return { ...h, attempts, finish, waitForLogin, assertReady };
 }
 
 for (const target of targets) {
-  test(`${target}: reopened popups share one connection and observe success`, async () => {
+  test(`${target}: reopened popups share one connection and observe success`, { timeout: 5000 }, async () => {
     const h = harness(target);
     const first = h.send({ type: 'CONNECT_GOOGLE' });
-    await waitForLogin(h);
+    await h.waitForLogin();
     assert.equal((await h.send({ type: 'GET_POPUP_STATE' })).data.calendarConnectionPending, true);
     const reopened = h.send({ type: 'CONNECT_GOOGLE' });
     h.finish();
     const results = await Promise.all([first, reopened]);
     assert.equal(results[0].ok, true, JSON.stringify(results[0]));
     assert.deepEqual(results[0], results[1]);
-    assert.equal(h.calls, 1);
+    assert.equal(h.attempts.length, 1);
+    h.assertReady();
     assert.equal((await h.send({ type: 'GET_POPUP_STATE' })).data.calendarConnectionPending, false);
   });
 
   for (const reset of [false, true]) {
-    test(`${target}: ${reset ? 'full reset' : 'disconnect'} rejects a late browser result without restoring state`, async () => {
+    test(`${target}: ${reset ? 'full reset' : 'disconnect'} rejects a late browser result without restoring state`, { timeout: 5000 }, async () => {
       const h = harness(target);
       const pending = h.send({ type: 'CONNECT_GOOGLE' });
-      await waitForLogin(h);
+      await h.waitForLogin();
       assert.equal((await h.send({ type: 'DISCONNECT', target: reset ? 'all' : 'google' })).ok, true);
       const afterDisconnect = structuredClone(h.data[STATE_KEY]);
       h.finish();
@@ -90,18 +96,19 @@ for (const target of targets) {
     });
   }
 
-  test(`${target}: cancellation releases the connection and permits one fresh retry`, async () => {
+  test(`${target}: cancellation releases the connection and permits one fresh retry`, { timeout: 5000 }, async () => {
     const h = harness(target);
     const first = h.send({ type: 'CONNECT_GOOGLE' });
-    await waitForLogin(h);
+    await h.waitForLogin();
     h.attempts[0].reject(new Error('Sign-in cancelled'));
     assert.equal((await first).ok, false);
     assert.equal((await h.send({ type: 'GET_POPUP_STATE' })).data.calendarConnectionPending, false);
     const retry = h.send({ type: 'CONNECT_GOOGLE' });
-    for (let i = 0; i < 50 && h.calls < 2; i++) await new Promise(resolve => setTimeout(resolve, 2));
-    assert.equal(h.calls, 2);
+    await h.waitForLogin(2);
     h.finish(1);
     assert.equal((await retry).ok, true);
+    assert.equal(h.attempts.length, 2);
+    h.assertReady();
   });
 }
 
@@ -124,7 +131,7 @@ test('Chrome: separate adapters share pending authentication across interactive 
 const safari = await compileFixture('src', 'safari');
 
 for (const succeeds of [true, false]) {
-  test(`Chrome: interactive login waits for silent renewal (${succeeds ? 'success' : 'escalation'})`, async () => {
+  test(`Chrome: interactive login waits for silent renewal (${succeeds ? 'success' : 'escalation'})`, { timeout: 5000 }, async () => {
     const pending = deferred();
     const intents = [];
     const h = fixture(chrome, { getAuthToken: ({ interactive }) => {
@@ -134,7 +141,9 @@ for (const succeeds of [true, false]) {
     const silent = new h.api.GoogleCalendarAdapter().listManaged('calendar', {
       timeMin: '2026-10-01T00:00:00Z', timeMax: '2026-10-08T00:00:00Z'
     });
-    const silentOutcome = silent.catch(() => undefined);
+    const silentOutcome = succeeds
+      ? silent.then(events => assert.deepEqual([...events], []))
+      : assert.rejects(silent, { code: 'GOOGLE_AUTH_REQUIRED', technicalDetail: /interaction_required/ });
     await new Promise(resolve => setImmediate(resolve));
     const login = new h.api.GoogleCalendarAdapter().ensureConnected(true, 'calendar');
     await new Promise(resolve => setImmediate(resolve));

@@ -51,7 +51,9 @@ for (const succeeds of [true, false]) {
   test(`Reconnect waits for silent renewal, then ${succeeds ? 'uses its token' : 'opens exactly one consent window'}`, async () => {
     const h = harness();
     const silent = h.api.getBraveGoogleToken(false);
-    const silentOutcome = silent.catch(() => undefined);
+    const silentOutcome = succeeds
+      ? silent.then(token => assert.equal(token, 'fresh'))
+      : assert.rejects(silent, /interaction_required/);
     const login = h.api.getBraveGoogleToken(true);
     const repeated = h.api.getBraveGoogleToken(true);
     assert.equal(h.calls.length, 1);
@@ -120,16 +122,16 @@ test('Firefox: reconnect after disconnect cannot overlap the original consent wi
     launchWebAuthFlow: () => { calls++; opened.resolve(); return closed.promise; }
   } });
   const first = h.api.getFirefoxGoogleToken(true);
-  const firstOutcome = first.catch(error => error);
+  const firstOutcome = assert.rejects(first, /approve access/);
   await opened.promise;
   await h.api.disconnectFirefoxGoogle();
   const retry = h.api.getFirefoxGoogleToken(true);
-  const retryOutcome = retry.catch(error => error);
+  const retryOutcome = assert.rejects(retry, /approve access/);
   await tick();
   assert.equal(calls, 1, 'Disconnect must not forget the browser-owned window');
   closed.reject(new Error('The user did not approve access.'));
-  assert.match(String(await firstOutcome), /approve access/);
-  assert.match(String(await retryOutcome), /approve access/);
+  await Promise.all([firstOutcome, retryOutcome]);
+  assert.equal(calls, 1);
 });
 
 test('Firefox: interactive and silent renewal share one refresh request', async () => {

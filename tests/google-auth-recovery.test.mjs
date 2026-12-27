@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { eventRequest, isCalendarWrite } from './helpers/verified-server.mjs';
 import { compileFixture, fixture, STATE_KEY, schedule, activity } from './helpers/performance-fixture.mjs';
 
 const chrome = await compileFixture();
@@ -10,6 +11,13 @@ const brave = await compileFixture('src', 'chrome', {
 const window = { timeMin: '2026-09-28T00:00:00Z', timeMax: '2026-10-05T00:00:00Z' };
 const invalidCredentials = JSON.stringify({ error: { code: 401, message: 'Invalid Credentials' } });
 const denied = () => new Response(invalidCredentials, { status: 401 });
+
+function calendarRequests(h) {
+  return h.requests.filter(r => r.url.startsWith('https://www.googleapis.com/calendar/v3/'));
+}
+function assertRenewal(h, expected = ['stale', 'fresh']) {
+  assert.deepEqual(calendarRequests(h).map(r => r.headers.Authorization), expected.map(token => 'Bearer ' + token));
+}
 
 for (const interactive of [false, true]) {
   test(`Chrome renews a rejected token and reuses the existing calendar (interactive=${interactive})`, async () => {
@@ -24,8 +32,8 @@ for (const interactive of [false, true]) {
     assert.equal(connected.calendarId, 'calendar');
     assert.deepEqual(removed, ['stale']);
     assert.deepEqual(intents, [interactive, interactive]);
-    assert.equal(h.requests.length, 2);
-    assert.equal(h.requests.some(r => r.method === 'POST'), false);
+    assertRenewal(h);
+    assert.equal(h.requests.some(isCalendarWrite), false);
   });
 }
 
@@ -47,7 +55,7 @@ test('Concurrent and late 401 responses share one renewal without clearing the f
   await Promise.all([adapter.listManaged('calendar', window), adapter.listManaged('calendar', window)]);
   assert.deepEqual(removed, ['stale']);
   assert.equal(h.counts.tokens, 2);
-  assert.equal(h.requests.length, 4);
+  assertRenewal(h, ['stale', 'stale', 'fresh', 'fresh']);
 });
 
 test('Persistent 401 is bounded, gives recovery instructions and preserves technical details', async () => {
@@ -76,15 +84,17 @@ test('A mismatched Google callback explains the build configuration failure befo
 });
 
 test('Failed silent renewal does not open consent or create another calendar', async () => {
+  const intents = [];
   const h = fixture(chrome, {
     getAuthToken: ({ interactive }, count) => {
-      assert.equal(interactive, false);
+      intents.push(interactive);
       if (count === 2) throw new Error('User must sign in');
       return { token: 'stale' };
     }, fetch: async () => denied()
   });
   await assert.rejects(new h.api.GoogleCalendarAdapter().ensureConnected(false, 'calendar'), error => error.code === 'GOOGLE_AUTH_REQUIRED');
-  assert.equal(h.requests.length, 1);
+  assert.deepEqual(intents, [false, false]);
+  assert.deepEqual(h.requests.map(r => r.method ?? 'GET'), ['GET']);
 });
 
 test('Firefox refreshes a rejected access token while keeping the refresh credential', async () => {
@@ -99,6 +109,7 @@ test('Firefox refreshes a rejected access token while keeping the refresh creden
   h.data.lectioSyncFirefoxGoogleRefreshTokenV1 = 'user-refresh';
   await new h.api.GoogleCalendarAdapter().listManaged('calendar', window);
   assert.equal(refreshed, 2);
+  assertRenewal(h);
   assert.equal(h.data.lectioSyncFirefoxGoogleRefreshTokenV1, 'user-refresh');
 });
 
@@ -119,6 +130,7 @@ test(`Brave renews its own rejected cache when Chrome cache removal is ${chromeC
   });
   await new h.api.GoogleCalendarAdapter().listManaged('calendar', window);
   assert.equal(authorizations, 2);
+  assertRenewal(h);
 });
 }
 
@@ -132,16 +144,14 @@ test('A full sync recovers credentials without pausing or creating duplicate eve
         return response;
       }
       if (init.headers.Authorization === 'Bearer stale') return denied();
-      if (init.method === 'POST' && new URL(url).pathname.endsWith('/events')) {
-        const resource = JSON.parse(init.body);
-        events.push(resource);
-        return Response.json({ id: resource.id });
-      }
-      return Response.json({ id: 'calendar', items: events });
+      return eventRequest(events, url, init);
     }
   });
   const summary = await h.api.runSync(true);
   assert.equal(summary.inserted, 1);
+  const [first, ...retries] = calendarRequests(h);
+  assert.equal(first.headers.Authorization, 'Bearer stale');
+  assert.ok(retries.every(r => r.headers.Authorization === 'Bearer fresh'));
   assert.equal(h.data[STATE_KEY].status, 'healthy');
   assert.equal(h.events.length, 1);
   assert.equal(h.requests.filter(r => r.method === 'POST').length, 1);
@@ -165,7 +175,7 @@ test('A rejected calendar write retries the identical event and counts it once',
   const result = await new h.api.GoogleCalendarAdapter().apply('calendar', [{ kind: 'insert', event }]);
   assert.equal(result.inserted, 1);
   assert.equal(accepted.length, 1);
-  assert.equal(h.requests.length, 2);
+  assertRenewal(h);
   assert.equal(h.requests[0].body, h.requests[1].body);
 });
 
@@ -183,5 +193,5 @@ test('Persistent rejection during sync preserves diagnosis and makes no event wr
   assert.equal(h.data[STATE_KEY].status, 'google_disconnected');
   assert.match(error.message, /Reconnect Google Calendar/);
   assert.equal(error.technicalDetail, invalidCredentials);
-  assert.equal(h.requests.some(r => r.method === 'POST'), false);
+  assert.equal(h.requests.some(isCalendarWrite), false);
 });

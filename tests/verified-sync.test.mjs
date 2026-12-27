@@ -107,7 +107,17 @@ for (const [label, change] of [
   });
 }
 
-for (const [field, value] of [['summary','Physics'], ['location','35'], ['description','Wrong teacher'], ['start',{ dateTime:'2026-09-30T10:00:00', timeZone:'Europe/Copenhagen' }], ['end',{ dateTime:'2026-09-30T11:00:00', timeZone:'Europe/Copenhagen' }], ['colorId','11'], ['transparency','transparent']]) {
+const timedStart = { dateTime: '2026-09-30T08:00:00', timeZone: 'Europe/Copenhagen' };
+const timedEnd = { dateTime: '2026-09-30T09:00:00', timeZone: 'Europe/Copenhagen' };
+for (const [field, value, expected] of [
+  ['summary', 'Physics', 'Biology'],
+  ['location', '35', '30'],
+  ['description', 'Wrong teacher', 'Class: 23 Bi-v/2\n\nTeacher: AA\n\nSynced privately by Lectio Sync.'],
+  ['start', { ...timedStart, dateTime: '2026-09-30T10:00:00' }, timedStart],
+  ['end', { ...timedEnd, dateTime: '2026-09-30T11:00:00' }, timedEnd],
+  ['colorId', '11', undefined],
+  ['transparency', 'transparent', 'opaque']
+]) {
   test(`Actual ${field} is corrected even when the stored fingerprint already matches`, async () => {
     const h = await verifiedServer(bundle);
     h.remote.push(await h.resource({ [field]: value }));
@@ -116,7 +126,7 @@ for (const [field, value] of [['summary','Physics'], ['location','35'], ['descri
     assert.equal(result.updated, 1);
     assert.equal(h.remote.length,1);
     assert.equal(h.remote[0].id,id);
-    assert.equal(h.remote[0].summary,'Biology');
+    assert.deepEqual(h.remote[0][field], expected);
     assert.equal(h.api.calendarContentMatches(await h.desired(), h.remote[0]), true);
     assert.equal((await h.api.runSync(true)).updated,0);
     assert.equal(h.writes()[0].headers['If-Match'],'"original"');
@@ -127,6 +137,8 @@ test('All-day corruption is corrected and offset/millisecond-equivalent times do
   const h = await verifiedServer(bundle);
   h.remote.push(await h.resource({ start: { date:'2026-09-30' }, end:{date:'2026-10-01'} }));
   assert.equal((await h.api.runSync(true)).updated,1);
+  assert.deepEqual(h.remote[0].start, timedStart);
+  assert.deepEqual(h.remote[0].end, timedEnd);
   h.remote[0].start = {dateTime:'2026-09-30T06:00:00.000Z'};
   h.remote[0].end = {dateTime:'2026-09-30T07:00:00+00:00'};
   assert.equal((await h.api.runSync(true)).updated,0);
@@ -144,10 +156,15 @@ test('Repair previews old physics, missing biology and private appointments with
   assert.equal(h.writes().length,0);
   const result = await h.api.applyCalendarRepair(review.token);
   assert.equal(result.deleted,1); assert.equal(result.inserted,1);
+  assert.deepEqual(h.writes().filter(r => r.method === 'DELETE').map(r => [
+    new URL(r.url).pathname, r.headers['If-Match']
+  ]), [[`/calendar/v3/calendars/calendar/events/${old.id}`, old.etag]]);
   assert.equal(h.remote.length,2);
   assert.deepEqual(h.remote.find(event => event.id === 'private-work'),privateEvent);
+  const requests = h.requests.length;
+  await assert.rejects(h.api.applyCalendarRepair(review.token), /Repair review expired/);
+  assert.equal(h.requests.length, requests);
   assert.equal((await h.api.previewCalendarRepair()).changes.length,0);
-  await assert.rejects(h.api.applyCalendarRepair(review.token));
 });
 
 for (const change of ['calendar','lectio','settings','account','etag']) {
@@ -159,8 +176,8 @@ for (const change of ['calendar','lectio','settings','account','etag']) {
     if (change === 'etag') h.remote[0].etag='"newer"';
     if (change === 'lectio') h.schedule = url => envelope(url, bioBrick.replaceAll('Biology','Cells'));
     if (change === 'settings') h.data[STATE_KEY].settings.includeTeacher=false;
-    if (change === 'account') h.data[STATE_KEY].lectioAccount.studentId='99';
-    await assert.rejects(h.api.applyCalendarRepair(review.token));
+    if (change === 'account') h.data[STATE_KEY].lectioAccount.connectedAt='2026-09-02T00:00:00.000Z';
+    await assert.rejects(h.api.applyCalendarRepair(review.token), /changed since review/);
     assert.equal(h.writes().length,0);
   });
 }
@@ -171,10 +188,11 @@ test('Expired, replaced and unknown repair reviews cannot be applied', async () 
   const first = await h.api.previewCalendarRepair();
   await h.api.previewCalendarRepair();
   await assert.rejects(h.api.applyCalendarRepair(first.token));
+  await h.api.previewCalendarRepair();
+  await assert.rejects(h.api.applyCalendarRepair('unknown'), /Repair review expired/);
   const current = await h.api.previewCalendarRepair();
   now += 11 * 60000;
   await assert.rejects(h.api.applyCalendarRepair(current.token));
-  await assert.rejects(h.api.applyCalendarRepair('unknown'));
   assert.equal(h.writes().length,0);
 });
 
@@ -182,11 +200,11 @@ test('Calendar preconditions stop writes after a remote edit during application'
   const h = await verifiedServer(bundle);
   h.remote.push(await h.resource({summary:'Physics'}));
   const review = await h.api.previewCalendarRepair();
-  h.rejectWrite = async (url, init) => {
-    assert.equal(init.headers['If-Match'],'"original"');
-    return Response.json({error:{message:'Changed concurrently'}},{status:412});
-  };
+  h.rejectWrite = () => Response.json({error:{message:'Changed concurrently'}},{status:412});
   await assert.rejects(h.api.applyCalendarRepair(review.token), error => error.calendarMayHaveChanged === true);
+  assert.deepEqual(h.writes().map(r => [r.method, new URL(r.url).pathname, r.headers['If-Match']]), [
+    ['PUT', `/calendar/v3/calendars/calendar/events/${h.remote[0].id}`, '"original"']
+  ]);
   assert.equal(h.remote[0].summary,'Physics');
 });
 
@@ -211,6 +229,20 @@ test('Copenhagen midnight window boundaries include the first hour on Mondays in
   assert.equal(api.copenhagenDayStart(new Date('2026-11-30T00:00:00Z')),'2026-11-29T23:00:00.000Z');
 });
 
+test('Calendar listing includes only events overlapping the Copenhagen week at both Sunday edges', async () => {
+  const h = await verifiedServer(bundle);
+  for (const [id, start, end] of [
+    ['before', '2026-09-27T23:00:00', '2026-09-28T00:00:00'],
+    ['overlap', '2026-09-27T21:30:00Z', '2026-09-27T22:30:00Z'],
+    ['sunday', '2026-10-04T23:00:00', '2026-10-05T00:00:00'],
+    ['after', '2026-10-05T00:00:00', '2026-10-05T01:00:00']
+  ]) h.remote.push(await h.resource({ id, start: { dateTime: start }, end: { dateTime: end } }));
+  const items = await new h.api.GoogleCalendarAdapter().listManaged('calendar', {
+    timeMin: '2026-09-27T22:00:00Z', timeMax: '2026-10-04T22:00:00Z'
+  });
+  assert.deepEqual(Array.from(items, item => item.id), ['overlap', 'sunday']);
+});
+
 test('Changing a confirmed connection requires choosing and confirming a new candidate explicitly', async () => {
   const h=fixture(startup,{sessionLectioAccount: {...account, studentId:'43'}, sendMessage:async()=>({url:personalUrl,studentId:'43',identityEvidence:'personal-timetable-v1'})});
   const result=await h.send({type:'START_LECTIO_SETUP'});
@@ -228,8 +260,10 @@ test('Changing a confirmed connection requires choosing and confirming a new can
 test('A background restart cannot apply an old repair token', async () => {
   const first=await verifiedServer(bundle);
   const preview=await first.api.previewCalendarRepair();
-  const restarted=await verifiedServer(bundle);
-  await assert.rejects(restarted.api.applyCalendarRepair(preview.token));
+  const restarted=await verifiedServer(bundle, { events: first.remote });
+  Object.assign(restarted.data, structuredClone(first.data));
+  await assert.rejects(restarted.api.applyCalendarRepair(preview.token), /Repair review expired/);
+  assert.equal(restarted.requests.length, 0);
   assert.equal(restarted.writes().length,0);
 });
 
@@ -260,10 +294,16 @@ test('Partial repair failure persists an honest error state and a new review rec
 test('A private event with a conflicting deterministic ID is never overwritten on insert recovery', async () => {
   const h=await verifiedServer(bundle);
   const event=await h.desired();
-  h.rejectWrite=async()=>Response.json({error:{message:'Already exists'}},{status:409});
-  // The fake GET returns no managed marker, simulating an unmarked collision.
-  await assert.rejects(new h.api.GoogleCalendarAdapter().apply('calendar',[{kind:'insert',event}]));
-  assert.equal(h.writes().some(request=>request.method==='PUT'),false);
+  const privateEvent = { id: event.id, status: 'confirmed', etag: '"private"', summary: 'Work' };
+  h.remote.push(privateEvent);
+  await assert.rejects(new h.api.GoogleCalendarAdapter().apply('calendar',[{kind:'insert',event}]), {
+    status: 409, message: /not this managed Lectio module/
+  });
+  const path = '/calendar/v3/calendars/calendar/events';
+  assert.deepEqual(h.requests.map(r => [r.method ?? 'GET', new URL(r.url).pathname]), [
+    ['POST', path], ['GET', path + '/' + event.id]
+  ]);
+  assert.deepEqual(h.remote, [privateEvent]);
 });
 
 test('A binding change between queued Google writes stops remaining operations', async () => {
@@ -301,7 +341,11 @@ for (const target of ['firefox','brave','safari']) {
           const summary={inserted:0,updated:0,deleted:0,unchanged:0,fetched:message.operations.length,completedAt:new Date().toISOString()};
           for(const operation of message.operations){
             if(operation.kind==='noop')summary.unchanged++;
-            else if(operation.kind==='delete'){nativeEvents.splice(nativeEvents.findIndex(event=>event.id===operation.eventId),1);summary.deleted++;}
+            else if(operation.kind==='delete'){
+              const index = nativeEvents.findIndex(event => event.id === operation.eventId);
+              if (index < 0) summary.unchanged++;
+              else { nativeEvents.splice(index, 1); summary.deleted++; }
+            }
             else {const index=nativeEvents.findIndex(event=>event.id===(operation.eventId??operation.event.id));if(index<0){nativeEvents.push(operation.event);summary.inserted++;}else{nativeEvents[index]=operation.event;summary.updated++;}}
           }
           return {ok:true,data:summary};

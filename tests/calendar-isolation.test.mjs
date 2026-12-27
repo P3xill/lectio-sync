@@ -31,12 +31,13 @@ for (const [label, school, identity, source] of [
 }
 
 test('Recovery checks historical managed events before storing an explicitly selected calendar', async () => {
-  const h = await verifiedServer(chrome);
+  const selected = 'other@group.calendar.google.com';
+  const h = await verifiedServer(chrome, { calendarId: selected });
   h.remote.push(await h.resource({
     id: await h.api.stableGoogleEventId('148', '99', 'absid:123'),
     start: { dateTime: '2024-01-01T10:00:00+01:00' }
   }));
-  await assert.rejects(h.api.connectCalendar(true, 'other@group.calendar.google.com'), { code: 'GOOGLE_AUTH_REQUIRED' });
+  await assert.rejects(h.api.connectCalendar(true, selected), { code: 'GOOGLE_AUTH_REQUIRED' });
   assert.equal(h.data[STATE_KEY].googleCalendarId, 'calendar');
   assert.equal(h.writes().length, 0);
 });
