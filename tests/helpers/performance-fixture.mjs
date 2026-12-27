@@ -33,7 +33,7 @@ export function fixture(bundle, options = {}) {
   const state = { status: 'healthy', lectioAccount: account, googleCalendarId: 'calendar', settings: { horizonWeeks: 8 }, sourceSnapshots: {}, ...options.state };
   const data = { [STATE_KEY]: structuredClone(state) };
   const activeLectioAccount = options.sessionLectioAccount ?? state.lectioAccount ?? account;
-  const counts = { tabs: 0, tokens: 0, gets: 0, sets: 0, native: 0, active: 0, maxActive: 0 };
+  const counts = { tabs: 0, tokens: 0, sets: 0, native: 0, active: 0, maxActive: 0 };
   const requests = [];
   const events = [];
   const event = { addListener() {} };
@@ -41,7 +41,10 @@ export function fixture(bundle, options = {}) {
   let tabUpdatedHandler;
   const browser = {
     storage: { session: options.session, local: {
-      get: async () => { counts.gets++; return structuredClone(data); },
+      get: async keys => {
+        const requested = Array.isArray(keys) ? keys : [keys];
+        return structuredClone(Object.fromEntries(requested.filter(key => Object.hasOwn(data, key)).map(key => [key, data[key]])));
+      },
       set: async (values) => { counts.sets++; Object.assign(data, structuredClone(values)); },
       remove: async (key) => { delete data[key]; }
     } },
