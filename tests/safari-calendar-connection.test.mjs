@@ -5,12 +5,31 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+async function runSwift(swift, expected) {
+  const directory = await mkdtemp(join(tmpdir(), 'lectio-native-lifecycle-'));
+  try {
+    const path = join(directory, 'test.swift');
+    await writeFile(path, swift);
+    const result = spawnSync('swift', [path], { encoding: 'utf8', timeout: 60_000 });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.ok(result.stdout.includes(expected), result.stdout);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+}
+
+function extract(source, pattern) {
+  const match = source.match(pattern);
+  assert.ok(match, `Missing Swift test fixture boundary: ${pattern}`);
+  return match[0];
+}
+
 test('Safari native bridge cancels late permission replies across handler instances', { skip: process.platform !== 'darwin' }, async () => {
   const source = await readFile('safari-native/SafariWebExtensionHandler.swift', 'utf8');
-  const ensure = source.slice(source.indexOf('        case "ENSURE_CALENDAR":'), source.indexOf('        case "LIST_EVENTS":'));
-  const disconnectStart = source.indexOf('        case "DISCONNECT":');
-  const disconnect = source.slice(disconnectStart, source.indexOf('        default:', disconnectStart));
-  const declarations = source.slice(source.indexOf('    private static let connectionLifecycleLock'), source.indexOf('    private let eventStore'));
+  const ensure = extract(source, /^        case "ENSURE_CALENDAR":[\s\S]*?(?=^        (?:case |default:))/m);
+  const disconnect = extract(source, /^        case "DISCONNECT":[\s\S]*?(?=^        (?:case |default:))/m);
+  const declarations = [
+    extract(source, /^ +private static let connectionLifecycleLock\b.*$/m),
+    extract(source, /^ +private static var connectionGeneration\b.*$/m)
+  ].join('\n');
   // Execute the production request handlers with deferred permission replies;
   // no EventKit access or changes to the user's calendars.
   const swift = `
@@ -47,19 +66,12 @@ loginHandler.permissionReplies.removeFirst()(.success(()))
 precondition(loginHandler.created == 1 && fresh.error == nil && fresh.data != nil)
 print("Native permission cancellation and fresh retry passed")
 `;
-  const directory = await mkdtemp(join(tmpdir(), 'lectio-native-lifecycle-'));
-  try {
-    const path = join(directory, 'test.swift');
-    await writeFile(path, swift);
-    const result = spawnSync('swift', [path], { encoding: 'utf8', timeout: 60_000 });
-    assert.equal(result.status, 0, result.stderr || result.stdout);
-    assert.match(result.stdout, /Native permission cancellation and fresh retry passed/);
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  await runSwift(swift, 'Native permission cancellation and fresh retry passed');
 });
 
 test('Safari calendar recovery handles stale IDs, multiple sources and ambiguous calendars without duplicates', { skip: process.platform !== 'darwin' }, async () => {
   const source = await readFile('safari-native/SafariWebExtensionHandler.swift', 'utf8');
-  const method = source.slice(source.indexOf('    private func ensureCalendar('), source.indexOf('    private func apply(_ color:'))
+  const method = extract(source, /^    private func ensureCalendar\([\s\S]*?^    \}$/m)
     .replace('private func ensureCalendar(', 'func ensureCalendar(');
   // Execute the production selection code with an isolated store. Never access
   // EventKit or the user's calendars from a regression test.
@@ -110,27 +122,32 @@ func harness() -> Harness { UserDefaults.standard.values = [:]; return Harness()
 func calendar(_ h: Harness, source: String = "google") -> EKCalendar {
     let c = EKCalendar(for: .event, eventStore: h.eventStore); c.source = EKSource(source); h.eventStore.items.append(c); return c
 }
-func rejects(_ action: () throws -> Void) { do { try action(); fatalError("Expected refusal") } catch {} }
+func rejects(_ diagnostic: String, _ action: () throws -> Void) {
+    do { try action(); fatalError("Expected refusal") }
+    catch let error as BridgeError { precondition(error.message.contains(diagnostic), error.message) }
+    catch { fatalError("Unexpected refusal: " + String(describing: error)) }
+}
 let multiSource = harness()
 let existing = calendar(multiSource, source: "other-google")
 let reused = try multiSource.ensureCalendar(currentIdentifier: nil, interactive: false, colorHex: nil)
 precondition(reused === existing && multiSource.eventStore.created == 0)
 let stale = harness()
 UserDefaults.standard.set("stale", forKey: "owned")
-rejects { _ = try stale.ensureCalendar(currentIdentifier: "stale", interactive: false, colorHex: nil) }
+rejects("temporarily unavailable") { _ = try stale.ensureCalendar(currentIdentifier: "stale", interactive: false, colorHex: nil) }
 precondition(stale.eventStore.created == 0 && UserDefaults.standard.string(forKey: "owned") == "stale")
 let ambiguous = harness()
 _ = calendar(ambiguous); _ = calendar(ambiguous)
-rejects { _ = try ambiguous.ensureCalendar(currentIdentifier: nil, interactive: true, colorHex: nil) }
+rejects("Multiple Lectio calendars") { _ = try ambiguous.ensureCalendar(currentIdentifier: nil, interactive: true, colorHex: nil) }
 precondition(ambiguous.eventStore.created == 0)
 let current = harness()
+_ = calendar(current)
 let connected = calendar(current)
 let restored = try current.ensureCalendar(currentIdentifier: connected.calendarIdentifier, interactive: false, colorHex: nil)
-precondition(restored === connected)
+precondition(restored === connected && UserDefaults.standard.string(forKey: "owned") == connected.calendarIdentifier)
 let colour = harness()
 let coloured = calendar(colour)
 colour.failColor = true
-rejects { _ = try colour.ensureCalendar(currentIdentifier: nil, interactive: true, colorHex: "#007AFF") }
+rejects("colour failed") { _ = try colour.ensureCalendar(currentIdentifier: nil, interactive: true, colorHex: "#007AFF") }
 precondition(UserDefaults.standard.string(forKey: "owned") == coloured.calendarIdentifier)
 colour.failColor = false
 _ = try colour.ensureCalendar(currentIdentifier: nil, interactive: true, colorHex: "#007AFF")
@@ -141,21 +158,14 @@ let repeatCalendar = try initial.ensureCalendar(currentIdentifier: nil, interact
 precondition(created === repeatCalendar && initial.eventStore.created == 1)
 let shared = harness()
 _ = calendar(shared)
-rejects { _ = try shared.ensureCalendar(currentIdentifier: nil, interactive: true, colorHex: nil, owner: "a") }
+rejects("exactly one Google account") { _ = try shared.ensureCalendar(currentIdentifier: nil, interactive: true, colorHex: nil, owner: "a") }
 shared.eventStore.sources = [EKSource("google")]
-rejects { _ = try shared.ensureCalendar(currentIdentifier: nil, interactive: false, colorHex: nil, owner: "a") }
+rejects("exactly one Google account") { _ = try shared.ensureCalendar(currentIdentifier: nil, interactive: false, colorHex: nil, owner: "a") }
 let a = try shared.ensureCalendar(currentIdentifier: nil, interactive: true, colorHex: nil, owner: "a")
 let b = try shared.ensureCalendar(currentIdentifier: a.calendarIdentifier, interactive: true, colorHex: nil, owner: "b")
 let again = try shared.ensureCalendar(currentIdentifier: nil, interactive: false, colorHex: nil, owner: "a")
 precondition(a !== b && again === a && shared.eventStore.created == 2)
-print("Six Safari calendar recovery scenarios passed")
+print("Safari calendar recovery passed")
 `;
-  const directory = await mkdtemp(join(tmpdir(), 'lectio-calendar-tests-'));
-  try {
-    const path = join(directory, 'test.swift');
-    await writeFile(path, swift);
-    const result = spawnSync('swift', [path], { encoding: 'utf8', timeout: 60_000 });
-    assert.equal(result.status, 0, result.stderr || result.stdout);
-    assert.match(result.stdout, /Six Safari calendar recovery scenarios passed/);
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  await runSwift(swift, 'Safari calendar recovery passed');
 });

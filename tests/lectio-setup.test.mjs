@@ -131,13 +131,14 @@ for (const target of ['chrome', 'firefox', 'safari']) {
   });
 
   test(`${target}: reopening setup discovers the signed-in timetable without a page notification`, async () => {
+    const discovery = [];
     const tabs = [{ id: 1, url: loginUrl }, { id: 2, url: timetableUrl }];
     const h = fixture(bundle, {
       state: { status: 'not_configured', lectioAccount: undefined, googleCalendarId: undefined },
       tabs,
       sendMessage: async (id, message) => {
         if (message.type === 'LECTIO_FETCH_PAGE') return livePage(message.url);
-        assert.equal(message.type, 'LECTIO_DISCOVER_ACCOUNT');
+        discovery.push([id, message.type]);
         if (id === 2) throw new Error('Content script unavailable in the older tab');
         return {
           url: tabs[0].url,
@@ -148,9 +149,12 @@ for (const target of ['chrome', 'firefox', 'safari']) {
     });
 
     assert.equal((await h.send({ type: 'GET_POPUP_STATE' })).data.lectioCandidate, undefined);
+    const expected = [[2, 'LECTIO_DISCOVER_ACCOUNT'], [1, 'LECTIO_DISCOVER_ACCOUNT']];
+    assert.deepEqual(discovery.splice(0), expected);
     tabs[0].url = frontPageUrl;
 
     const { lectioCandidate } = (await h.send({ type: 'GET_POPUP_STATE' })).data;
+    assert.deepEqual(discovery, expected);
     assert.equal(lectioCandidate?.studentId, '42');
     assert.equal(h.data[STATE_KEY].lectioAccount, undefined);
     assert.equal((await h.send({ type: 'CONFIRM_LECTIO_ACCOUNT', token: lectioCandidate.token })).ok, true);

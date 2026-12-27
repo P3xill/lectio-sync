@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { eventRequest } from './helpers/verified-server.mjs';
 import { compileFixture, fixture, STATE_KEY } from './helpers/performance-fixture.mjs';
 
 const bundle = await compileFixture();
@@ -36,15 +37,27 @@ test('A deleted lesson still present in Lectio can be restored', () => {
   assert.equal(result.operations[0].eventId, 'stable');
 });
 
-test('A deletion racing with another deletion completes and remaining writes continue', async () => {
-  const h = fixture(bundle, { fetch: async () => deleted() });
+test('A 410 frees a worker for a queued deletion while the other two are busy', { timeout: 5000 }, async () => {
+  let respondGone, release;
+  const gone = new Promise(resolve => { respondGone = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  const ids = ['gone', 'busy-a', 'busy-b', 'queued'];
+  const h = fixture(bundle, { fetch: async url => {
+    const id = new URL(url).pathname.split('/').at(-1);
+    if (id === 'gone') return gone;
+    if (id === 'busy-b') respondGone(deleted());
+    if (id === 'queued') release();
+    await blocked;
+    return new Response(null, { status: 204 });
+  } });
   const result = await new h.api.GoogleCalendarAdapter().apply('calendar', [
-    { kind: 'delete', eventId: 'already-deleted', sourceId: 'old' },
+    ...ids.map(eventId => ({ kind: 'delete', eventId, sourceId: eventId })),
     { kind: 'noop', eventId: 'kept', sourceId: 'kept' }
   ]);
-  assert.equal(result.deleted, 1);
+  assert.equal(result.deleted, 4);
   assert.equal(result.unchanged, 1);
-  assert.equal(h.requests.length, 1);
+  assert.deepEqual(h.requests.map(r => [r.method, new URL(r.url).pathname.split('/').at(-1)]),
+    ids.map(id => ['DELETE', id]));
 });
 
 for (const status of [401, 403, 404, 500]) {
@@ -75,11 +88,7 @@ test('A paused Chrome installation recovers and repeated syncs stay healthy with
         return response;
       }
       if (init.method === 'DELETE') { race = false; return deleted(); }
-      if (init.method === 'POST') {
-        const resource = JSON.parse(init.body);
-        events.push(resource);
-        return Response.json({ id: resource.id });
-      }
+      if (init.method === 'POST') return eventRequest(events, url, init);
       return Response.json({ items: [
         ...events,
         { id: await h.api.stableGoogleEventId('148', '42', 'old'), start: { dateTime: '2026-09-30T09:00:00+02:00' }, status: race ? 'confirmed' : 'cancelled', extendedProperties: { private: { sourceId: 'old', lectioSync: 'true', fingerprint: 'old' } } }

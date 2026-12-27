@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { compileFixture, fixture } from './helpers/performance-fixture.mjs';
 import vm from 'node:vm';
 import { build } from 'esbuild';
 
@@ -20,11 +21,11 @@ function harness() {
   return {
     run: context.activity.withBackgroundActivity,
     get cleared() { return cleared; },
-    async tick(time) { now = time; if (!cleared) callback(); for (let i = 0; i < 8; i++) await Promise.resolve(); }
+    async tick(time) { now = time; if (!cleared) callback(); await new Promise(resolve => setImmediate(resolve)); }
   };
 }
 
-test('Background activity spans a sync after its initiating view closes and is cleaned up on success', async () => {
+test('Background activity pulses while work is pending and stops on success', async () => {
   const h = harness();
   let finish;
   let pulses = 0;
@@ -54,9 +55,43 @@ test('Failed syncs stop activity and a failed pulse does not change the sync out
   const h = harness();
   let fail;
   const failure = new Error('sync failed');
-  const operation = h.run(() => new Promise((resolve, reject) => { fail = reject; }), async () => { throw new Error('browser unavailable'); });
+  let attempts = 0;
+  const operation = h.run(() => new Promise((resolve, reject) => { fail = reject; }), async () => {
+    attempts++;
+    throw new Error('browser unavailable');
+  });
   await h.tick(20_000);
+  assert.equal(attempts, 1);
+  await h.tick(40_000);
+  assert.equal(attempts, 2);
   fail(failure);
   await assert.rejects(operation, error => error === failure);
   assert.equal(h.cleared, true);
+});
+
+test('Firefox keeps a pending background sync active after the sender closes', { timeout: 5000 }, async t => {
+  const bundle = await compileFixture('src', 'firefox', { startup: true });
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let started, finish;
+  const fetching = new Promise(resolve => { started = resolve; });
+  const page = new Promise(resolve => { finish = resolve; });
+  const h = fixture(bundle, { tabs: [], fetch: () => { started(); return page; } });
+  const pulse = t.mock.method(h.browser.runtime, 'getPlatformInfo');
+  const { port1: popup, port2: background } = new MessageChannel();
+  const settled = new Promise(resolve => {
+    background.once('message', message => resolve(h.send(message)));
+  });
+  popup.postMessage({ type: 'SYNC_NOW' });
+  await fetching;
+  background.ref();
+  popup.close();
+  await new Promise(resolve => background.once('close', resolve));
+  t.mock.timers.tick(20_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pulse.mock.callCount(), 1);
+  finish(new Response('Sign in', { status: 401 }));
+  assert.equal((await settled).ok, false);
+  t.mock.timers.tick(20_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pulse.mock.callCount(), 1);
 });

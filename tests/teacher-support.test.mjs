@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { eventRequest } from './helpers/verified-server.mjs';
 import vm from 'node:vm';
 import { build } from 'esbuild';
 import { compileFixture, fixture, STATE_KEY, schedule, activity, account } from './helpers/performance-fixture.mjs';
@@ -27,6 +28,9 @@ const timetableDoc = ({ owner = 'S42', action = './SkemaNy.aspx', duplicate = fa
 test('Only the unique owner header of the signed-in timetable identifies the student or teacher', () => {
   assert.equal(api.personalTimetableAccountFromDocument(timetableDoc(), personalUrl)?.studentId, '42');
   assert.equal(api.personalTimetableAccountFromDocument(timetableDoc({ owner: 'T42' }), personalUrl)?.teacherId, '42');
+  for (const owner of ['T', 'T-42', 'T42extra', 'T42&S99', 'T' + '1'.repeat(33)]) {
+    assert.equal(api.personalTimetableAccountFromDocument(timetableDoc({ owner }), personalUrl), undefined);
+  }
   for (const query of ['elevid=99', 'holdid=99', 'type=elev', 'week=402026&week=412026']) {
     assert.equal(api.personalTimetableAccountFromDocument(timetableDoc(), personalUrl + '?' + query), undefined);
   }
@@ -68,17 +72,13 @@ for (const target of ['chrome', 'firefox']) {
         Object.defineProperty(response, 'url', { value: raw });
         return response;
       }
-      if (init.method === 'POST' || init.method === 'PUT') {
-        const resource = JSON.parse(init.body);
-        if (init.method === 'POST') events.push(resource); else events[0] = resource;
-        return Response.json({ id: resource.id });
-      }
-      return Response.json({ items: events });
+      return eventRequest(events, raw, init);
     } });
     h.data.lectioSyncFirefoxGoogleRefreshTokenV1 = 'fixture-refresh';
     h.data.lectioSyncOwnedGoogleCalendarV1 = 'calendar';
     assert.equal((await h.api.runSync(true)).inserted, 1);
     const id = h.events[0].id, start = h.events[0].start.dateTime;
+    h.events.push({ id: 'unrelated', summary: 'Personal' });
     phase = 'moved';
     assert.equal((await h.api.runSync(true)).updated, 1);
     assert.notEqual(h.events[0].start.dateTime, start);
@@ -91,7 +91,7 @@ for (const target of ['chrome', 'firefox']) {
     assert.equal((await h.api.runSync(true)).updated, 1);
     assert.equal(h.events[0].transparency, 'opaque');
     assert.equal(h.events[0].id, id);
-    assert.equal(h.events.length, 1);
+    assert.deepEqual(h.events.slice(1), [{ id: 'unrelated', summary: 'Personal' }]);
     assert.equal(h.requests.filter(r => r.method === 'POST' && r.url.includes('/calendar/v3/')).length, 1);
   });
 }

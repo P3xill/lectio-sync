@@ -1,23 +1,15 @@
+import { isCalendarWrite } from './helpers/verified-server.mjs';
 import { schedulePage, fixedDate } from './helpers/lectio-response.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
-import { build } from 'esbuild';
+import { account, compileFixture, STATE_KEY as STATE } from './helpers/performance-fixture.mjs';
 
-const STATE = 'lectioSyncStateV1';
 const CREDENTIAL = 'lectioSyncNativeBridgeCredentialV1';
 const alarm = 'lectio-sync-periodic';
-const account = { schoolId: '148', studentId: '42', bindingVersion: 1, personalTimetable: true, connectedAt: '2026-09-01T00:00:00.000Z' };
 const schedule = `<table class="s2skema"><tr><td data-date="2026-09-30"><a class="s2skemabrik" href="/lectio/148/SkemaNy.aspx?absid=123" data-tooltip="Mathematics&#10;30/9-2026 08:00 til 09:00&#10;Hold: 3x">Mathematics</a></td></tr></table>`;
-const bundle = await build({
-  stdin: { contents: `import './src/background'; import { runSync, scheduleNextSync } from './src/core/sync-engine'; globalThis.testEngine = { runSync, scheduleNextSync };`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, write: false, format: 'iife', platform: 'browser',
-  define: { __TARGET_BROWSER__: '"chrome"', __CHROMIUM_OAUTH_MODE__: '"chrome"', __GOOGLE_FIREFOX_OAUTH_CLIENT_ID__: '"fixture"', __GOOGLE_FIREFOX_OAUTH_CLIENT_SECRET__: '"fixture"', __GOOGLE_BRAVE_OAUTH_CLIENT_ID__: '"fixture"' },
-  plugins: [{ name: 'browser-fixture', setup(build) {
-    build.onResolve({ filter: /^webextension-polyfill$/ }, () => ({ path: 'browser', namespace: 'fixture' }));
-    build.onLoad({ filter: /.*/, namespace: 'fixture' }, () => ({ contents: 'export default globalThis.testBrowser;', loader: 'js' }));
-  } }]
-});
+const bundle = await compileFixture('src', 'chrome', { startup: true });
 
 test('Runtime recovery validates the secondary calendar ID before any Google requests', async () => {
   const h = await harness();
@@ -37,7 +29,7 @@ test('Runtime recovery validates the secondary calendar ID before any Google req
 });
 
 async function harness(mode = 'none', options = {}) {
-  const data = { [STATE]: { nativeBridgeMode: mode, status: 'healthy', lectioAccount: account, googleCalendarId: 'calendar', settings: { horizonWeeks: 2 }, sourceSnapshots: {} } };
+  const data = { [STATE]: { nativeBridgeMode: mode, status: 'healthy', lectioAccount: { ...account }, googleCalendarId: 'calendar', settings: { horizonWeeks: 2 }, sourceSnapshots: {} } };
   if (options.credential) data[CREDENTIAL] = 'a'.repeat(43);
   const alarms = new Map(mode === 'nativeActive' ? [] : [[alarm, { periodInMinutes: 10 }]]);
   const listeners = {};
@@ -85,9 +77,9 @@ async function harness(mode = 'none', options = {}) {
     runtime: { getManifest: () => ({ oauth2: { client_id: '123456-test.apps.googleusercontent.com' } }) }
   }, Date: fixedDate(), fetch, Response, Headers, URL, URLSearchParams, AbortSignal, TextEncoder, TextDecoder, crypto: webcrypto, atob, btoa, console,
   setTimeout: (fn, ms) => { const timer = setTimeout(() => { timers.delete(timer); fn(); }, ms); timer.unref(); timers.add(timer); return timer; }, clearTimeout });
-  vm.runInContext(bundle.outputFiles[0].text, context);
+  vm.runInContext(bundle, context);
   const send = (message, sender = {}) => listeners.message(message, sender);
-  return { data, alarms, events, requests, listeners, send, engine: context.testEngine, cleanup: () => { for (const timer of timers) clearTimeout(timer); } };
+  return { data, alarms, events, requests, listeners, send, cleanup: () => { for (const timer of timers) clearTimeout(timer); } };
 }
 
 for (const succeeds of [true, false]) {
@@ -116,7 +108,7 @@ for (const succeeds of [true, false]) {
       assert.equal(popup.calendarConnectionPending, false);
       assert.equal(popup.status, succeeds ? 'ready' : 'google_disconnected');
       assert.equal('calendarConnectionPending' in h.data[STATE], false, 'Transient status must not survive browser restart');
-      assert.equal(h.requests.some(r => r.method === 'POST'), false);
+      assert.equal(h.requests.some(isCalendarWrite), false);
     } finally { h.cleanup(); }
   });
 }
@@ -165,6 +157,7 @@ test('An extension update invalidates horizon coverage so future lessons are rea
   const h = await harness();
   try {
     h.data[STATE].fullSyncThrough = '2027-12-01T00:00:00.000Z';
+    h.alarms.clear();
     h.listeners.installed();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(h.data[STATE].fullSyncThrough, undefined);
@@ -210,7 +203,8 @@ test('Passive discovery cannot switch a confirmed account', async () => {
   const h = await harness();
   try {
     const url = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx';
-    const result = await h.send({ type: 'LECTIO_PAGE_SEEN', url, studentId: '43' }, { url });
+    const result = await h.send({ type: 'LECTIO_PAGE_SEEN', url, studentId: '43', identityEvidence: 'personal-timetable-v1' }, { url });
+    assert.equal(result.data.lectioAccount.studentId, '42');
     assert.equal(result.ok, true, JSON.stringify(result.error));
     assert.ok(h.alarms.has(alarm));
     assert.equal(h.data[STATE].lectioAccount.studentId, '42');
@@ -223,7 +217,7 @@ test('Expired Lectio session makes no Google event writes and reports recovery s
     const result = await h.send({ type: 'SYNC_NOW' });
     assert.equal(result.ok, false);
     assert.equal(result.error.code, 'LECTIO_AUTH_REQUIRED');
-    assert.equal(h.events.length, 0);
+    assert.equal(h.requests.some(isCalendarWrite), false);
     assert.equal(h.data[STATE].status, 'lectio_expired');
   } finally { h.cleanup(); }
 });
@@ -258,7 +252,8 @@ test('Rediscovering an unchanged Lectio account avoids a storage rewrite', async
     await h.send({ type: 'GET_STATE' });
     const previous = h.data[STATE];
     const url = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx';
-    const result = await h.send({ type: 'LECTIO_PAGE_SEEN', url, studentId: '42' }, { url });
+    const result = await h.send({ type: 'LECTIO_PAGE_SEEN', url, studentId: '42', identityEvidence: 'personal-timetable-v1' }, { url });
+    assert.equal(result.data.lectioAccount.studentId, '42');
     assert.equal(result.ok, true);
     assert.equal(h.data[STATE], previous);
   } finally { h.cleanup(); }

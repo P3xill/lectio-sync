@@ -73,7 +73,10 @@ test('An existing calendar is verified with event access even when calendar meta
 
 test('Explicit recovery saves only a verified secondary calendar and never creates a replacement', async () => {
   const calendarId = 'recovered@group.calendar.google.com';
-  const h = fixture(bundle, { state: { googleCalendarId: undefined }, fetch: async () => Response.json({ kind: 'calendar#events' }) });
+  const h = fixture(bundle, { state: { googleCalendarId: undefined }, fetch: async url => {
+    assert.equal(decodeURIComponent(new URL(url).pathname), `/calendar/v3/calendars/${calendarId}/events`);
+    return Response.json({ kind: 'calendar#events' });
+  } });
   const connected = await h.api.connectCalendar(true, calendarId);
   assert.equal(connected.googleCalendarId, calendarId);
   assert.equal(h.data[ownershipKey], calendarId);
@@ -87,10 +90,20 @@ test('Explicit recovery saves only a verified secondary calendar and never creat
     assert.equal(denied.data[ownershipKey], 'previous');
     assert.equal(denied.requests.some(r => r.method === 'POST'), false);
   }
-  for (const id of ['primary', 'someone@gmail.com', 'https://example.com', 'x'.repeat(513)]) {
+  for (const id of ['primary', 'someone@gmail.com', 'https://example.com']) {
     await assert.rejects(new h.api.GoogleCalendarAdapter().useExistingCalendar(id, true));
   }
   assert.equal(h.requests.length, 1);
+});
+
+test('Secondary calendar IDs allow 512 characters and refuse 513 before verification', async () => {
+  const h = fixture(bundle);
+  const adapter = new h.api.GoogleCalendarAdapter();
+  const id = '@group.calendar.google.com'.padStart(512, 'x');
+  assert.equal((await adapter.useExistingCalendar(id, true)).calendarId, id);
+  await assert.rejects(adapter.useExistingCalendar('x' + id, true));
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.data[ownershipKey], id);
 });
 
 test('Calendar creation limits explain recovery and do not retry or save a phantom calendar', async () => {

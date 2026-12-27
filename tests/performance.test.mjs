@@ -1,3 +1,4 @@
+import { isCalendarWrite } from './helpers/verified-server.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { compileFixture, fixture, STATE_KEY, schedule, activity, account } from './helpers/performance-fixture.mjs';
@@ -47,7 +48,7 @@ test('Schedule failure drains other reads and starts no activity or calendar wri
   } });
   await assert.rejects(h.api.runSync(true), error => error.code === 'LECTIO_AUTH_REQUIRED');
   assert.equal(active, 0); assert.equal(started, 4);
-  assert.equal(h.requests.some(r => r.url.includes('/aktivitet/') || r.method === 'POST'), false);
+  assert.equal(h.requests.some(r => r.url.includes('/aktivitet/') || isCalendarWrite(r)), false);
 });
 
 test('Account changes during concurrent reads still prevent calendar mutation', async () => {
@@ -59,7 +60,7 @@ test('Account changes during concurrent reads still prevent calendar mutation', 
     return Response.json({ id: 'calendar', items: [] });
   } });
   await assert.rejects(h.api.runSync(true), error => /account or calendar changed/.test(error.message));
-  assert.equal(h.requests.some(r => r.method === 'POST' || r.method === 'PUT' || r.method === 'DELETE'), false);
+  assert.equal(h.requests.some(isCalendarWrite), false);
 });
 
 test('Safari shares tab discovery across reads and refreshes on preferred-tab failure', async () => {
@@ -92,12 +93,13 @@ test('Google projection retains pagination and concurrent reads share authentica
   const h = fixture(chrome, { tokenLatency: 5, fetch: async url => {
     const query = new URL(url).searchParams;
     assert.equal(query.get('fields'), 'nextPageToken,items(id,status,etag,summary,description,location,start,end,colorId,transparency,extendedProperties/private)');
+    if (query.has('pageToken')) assert.equal(query.get('pageToken'), 'second');
     return Response.json({ items: [{ id: query.get('pageToken') ?? 'first', status: 'confirmed', extendedProperties: { private: { lectioSync: 'true', sourceId: 'absid:123', fingerprint: 'abc', lectioStatus: 'changed' } } }], ...(query.has('pageToken') ? {} : { nextPageToken: 'second' }) });
   } });
   const adapter = new h.api.GoogleCalendarAdapter();
   const window = { timeMin: '2026-09-28T00:00:00Z', timeMax: '2026-10-05T00:00:00Z' };
   const [left, right] = await Promise.all([adapter.listManaged('calendar', window), adapter.listManaged('calendar', window)]);
-  assert.deepEqual(plain(left), plain(right)); assert.equal(left.length, 2); assert.equal(left[1].lectioStatus, 'changed');
+  assert.deepEqual(plain(left), plain(right)); assert.deepEqual(Array.from(left, event => event.id), ['first', 'second']); assert.equal(left[1].lectioStatus, 'changed');
   assert.equal(h.counts.tokens, 2); assert.equal(h.requests.length, 4);
 });
 
@@ -117,12 +119,12 @@ test('Parser preserves labels, composites, nested text, rejection limits and Uni
 });
 
 test('Storage keeps the newest 2000 snapshots and patches with one sanitized write', async () => {
-  const sourceSnapshots = Object.fromEntries(Array.from({ length: 2100 }, (_, i) => ['absid:' + i, { fingerprint: 'abc', missingStreak: 0, lastSeenAt: new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString() }]));
+  const ids = Array.from({ length: 2100 }, (_, i) => (i * 31) % 2100);
+  const sourceSnapshots = Object.fromEntries(ids.map(i => ['absid:' + i, { fingerprint: 'abc', missingStreak: 0, lastSeenAt: new Date(Date.UTC(2026, 0, 1) + i * 1000).toISOString() }]));
   const h = fixture(chrome, { state: { sourceSnapshots } });
   const next = await h.api.patchState({ status: 'ready' });
-  assert.equal(Object.keys(next.sourceSnapshots).length, 2000);
-  assert.equal(next.sourceSnapshots['absid:0'], undefined);
-  assert.ok(next.sourceSnapshots['absid:2099']); assert.equal(h.counts.sets, 1);
+  assert.deepEqual(new Set(Object.keys(next.sourceSnapshots)), new Set(Array.from({ length: 2000 }, (_, i) => 'absid:' + (i + 100))));
+  assert.equal(h.counts.sets, 1);
   assert.equal(next.lectioAccount.studentId, account.studentId);
 });
 
@@ -151,21 +153,30 @@ test('Activity failure drains enrichment workers and stops further requests', as
   } });
   await assert.rejects(h.api.runSync(true), error => error.code === 'LECTIO_AUTH_REQUIRED');
   assert.equal(active, 0); assert.equal(started, 8);
-  assert.equal(h.requests.some(r => r.method === 'POST'), false);
+  assert.equal(h.requests.some(isCalendarWrite), false);
 });
 
 test('Concurrent sync callers share one run and an explicit full run queues once', async () => {
-  const h = fixture(chrome, { latency: 5, state: {
+  let release, started;
+  const authenticating = new Promise(resolve => { started = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = fixture(chrome, { getAuthToken: () => { started(); return gate; }, state: {
     lastSuccessAt: '2026-10-01T00:00:00.000Z', fullSyncThrough: '2027-10-01T00:00:00.000Z', settings: { horizonWeeks: 12 }
   } });
-  const periodic = h.api.runSync();
-  assert.equal(h.api.runSync(), periodic);
-  const full = h.api.runSync(true);
-  assert.equal(h.api.runSync(true), full);
-  assert.notEqual(periodic, full);
-  await Promise.all([periodic, full]);
-  const scheduleReads = h.requests.filter(r => r.url.includes('SkemaNy.aspx'));
-  assert.equal(scheduleReads.length, 4 + 13);
+  const periodic = [h.api.runSync(), h.api.runSync()];
+  const full = [h.api.runSync(true), h.api.runSync(true)];
+  const weeks = () => h.requests.filter(r => r.url.includes('SkemaNy.aspx')).map(r => new URL(r.url).searchParams.get('week'));
+  await authenticating;
+  const pendingWeeks = weeks();
+  release({ token: 'fixture-token' });
+  const [first, shared, queued, repeated] = await Promise.all([...periodic, ...full]);
+  assert.deepEqual(shared, first);
+  assert.deepEqual(repeated, queued);
+  assert.equal(first.inserted, 1);
+  assert.equal(queued.unchanged, 1);
+  assert.equal(pendingWeeks.length, 4);
+  assert.equal(weeks().length, 4 + 13);
+  assert.equal(new Set(weeks().slice(4)).size, 13);
   assert.equal(h.events.length, 1);
 });
 
@@ -241,7 +252,13 @@ test('Failed Google authentication is shared in flight and can be retried', asyn
 });
 
 test('Immutable event-ID cache isolates accounts while fingerprints stay fresh', async () => {
-  const { api } = fixture(chrome);
+  // Replace only this VM's crypto binding, leaving Node's shared Web Crypto untouched.
+  const { api, browser } = fixture(`
+    const subtle = crypto.subtle;
+    testBrowser.digests = 0;
+    globalThis.crypto = { subtle: { digest(...args) { testBrowser.digests++; return subtle.digest(...args); } } };
+    ${chrome}
+  `);
   const state = await api.getState();
   const source = api.parseLectioSchedule(schedule).events[0];
   const first = await api.toCalendarEvent(source, account, state.settings);
@@ -249,8 +266,14 @@ test('Immutable event-ID cache isolates accounts while fingerprints stay fresh',
   assert.equal(changed.id, first.id); assert.notEqual(changed.fingerprint, first.fingerprint);
   const other = await api.toCalendarEvent(source, { ...account, studentId: '99' }, state.settings);
   assert.notEqual(other.id, first.id);
-  for (let i = 0; i < 2100; i++) await api.stableGoogleEventId('148', '42', 'absid:' + i);
-  assert.equal(await api.stableGoogleEventId('148', '42', source.sourceId), first.id);
+  const lookup = () => api.stableGoogleEventId('148', '42', source.sourceId);
+  const before = browser.digests;
+  assert.equal(await lookup(), first.id);
+  assert.equal(browser.digests, before);
+  for (let i = 1000; i < 3100; i++) await api.stableGoogleEventId('148', '42', 'absid:' + i);
+  const after = browser.digests;
+  assert.equal(await lookup(), first.id);
+  assert.equal(browser.digests, after + 1);
 });
 
 test('Safari response fast path still rejects pages exceeding the UTF-8 limit', async () => {
