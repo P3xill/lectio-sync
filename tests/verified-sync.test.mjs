@@ -156,6 +156,9 @@ test('Repair previews old physics, missing biology and private appointments with
   assert.equal(h.writes().length,0);
   const result = await h.api.applyCalendarRepair(review.token);
   assert.equal(result.deleted,1); assert.equal(result.inserted,1);
+  assert.deepEqual(h.writes().filter(r => r.method === 'DELETE').map(r => [
+    new URL(r.url).pathname, r.headers['If-Match']
+  ]), [[`/calendar/v3/calendars/calendar/events/${old.id}`, old.etag]]);
   assert.equal(h.remote.length,2);
   assert.deepEqual(h.remote.find(event => event.id === 'private-work'),privateEvent);
   const requests = h.requests.length;

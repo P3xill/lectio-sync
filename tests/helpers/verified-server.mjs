@@ -8,11 +8,12 @@ export const envelope = (url, html = bioBrick) => schedulePage(html, account, ur
 export const isCalendarWrite = ({ url, method }) =>
   url.includes('/calendar/v3/') && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
 
-const eventsPath = '/calendar/v3/calendars/calendar/events';
-export function eventRequest(events, url, init, revision = 1) {
-  const { pathname } = new URL(url);
+const calendarPath = (id = 'calendar') => `/calendar/v3/calendars/${encodeURIComponent(id)}/events`;
+export function eventRequest(events, url, init, revision = 1, eventsPath = calendarPath()) {
+  const { origin, pathname } = new URL(url);
   const method = init.method ?? 'GET';
   const missing = () => new Response('Unknown event', { status: 404 });
+  if (origin !== 'https://www.googleapis.com') return missing();
   if (pathname === eventsPath) {
     if (method === 'GET') return Response.json({ items: events });
     if (method !== 'POST') return missing();
@@ -46,6 +47,7 @@ function localTime(value) {
 
 export async function verifiedServer(bundle, options = {}) {
   const remote = options.events ?? [];
+  const eventsPath = calendarPath(options.calendarId);
   let revision = 1;
   const server = { remote, schedule: options.schedule ?? ((url) => envelope(url)), rejectWrite: undefined, pauseRead: undefined };
   const h = fixture(bundle, { ...options, rawLectio: true, fetch: async (url, init, context) => {
@@ -58,10 +60,9 @@ export async function verifiedServer(bundle, options = {}) {
     if (url === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'fixture', expires_in: 3600 });
     const write = init.method && init.method !== 'GET';
     if (write && server.rejectWrite) return server.rejectWrite(url, init, context);
-    // Recovery may also inspect an explicitly selected calendar.
-    const { pathname, searchParams: query } = new URL(url);
-    if (write || !/^\/calendar\/v3\/calendars\/[^/]+\/events$/.test(pathname)) {
-      return eventRequest(remote, url, init, revision++);
+    const { origin, pathname, searchParams: query } = new URL(url);
+    if (write || origin !== 'https://www.googleapis.com' || pathname !== eventsPath) {
+      return eventRequest(remote, url, init, revision++, eventsPath);
     }
     // Return unmarked events too to verify client-side private-event protection.
     // Like Google, list every event that overlaps the window, including events
