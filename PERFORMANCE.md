@@ -13,14 +13,13 @@ Local medians of seven samples after warmup, alternating baseline/current order 
 | Nested 1000-paragraph activity parse | 38.839 | 15.502 | 60.1% |
 | 40-event schedule parse | 2.301 | 2.268 | 1.4% |
 | 2000-snapshot storage patch | 43.356 | 22.551 | 48.0% |
-| 500-event conversion, cold immutable-ID cache | 44.554 | 22.010 | 50.6% |
-| 500-event conversion, warm immutable-ID cache | 40.665 | 10.686 | 73.7% |
 | 13-week sync, one unique event, 15ms simulated Lectio latency | 251.014 | 94.352 | 62.4% |
-| 13-week unchanged sync, 260 unique events, 15ms simulated Lectio latency | 917.700 | 717.855 | 21.8% |
 | Display date formatting | 0.083 | 0.003 | 96.9% |
 | Native parsing of 1,000 local date strings | 820.570 | 55.256 | 93.3% |
 
-The sync fixtures simulate 15 ms latency per Lectio request and use mocked Google responses. The 260-event case prepopulates matching calendar events and exercises unchanged reconciliation, all linked activity reads, and local fixture setup. The one-event case isolates schedule-read overhead. Storage measurements include cloned in-memory fixtures, not real extension storage IPC. Startup measures evaluation of a bundled background script inside fresh Node VM contexts; it is not a browser startup profile. Small parser differences fluctuate between runs, so treat their percentage as noise-sensitive.
+The historical conversion and 260-event comparisons have been withdrawn. The baseline path could force sequential conversion even when the baseline supported concurrency. In the unchanged-sync case, a single fixed lesson date and different clocks for seeding and fetching could allow missing lessons and new inserts to pass the unchanged-count check.
+
+The sync fixtures simulate 15 ms latency per Lectio request and use mocked Google responses. The corrected 260-event case uses one frozen clock and 20 lessons per week. Each run checks 13 timetable requests, 260 distinct activity reads, 260 unchanged events and zero calendar writes. Timing includes local fixture setup. The one-event case isolates schedule-read overhead. Storage measurements include cloned in-memory fixtures, not real extension storage IPC. Startup measures evaluation of a bundled background script inside fresh Node VM contexts; it is not a browser startup profile. Small parser differences fluctuate between runs, so treat their percentage as noise-sensitive.
 
 ## Implemented changes
 
@@ -42,7 +41,7 @@ Coverage includes concurrency bounds/order, draining schedule and activity failu
 
 ## Reproduction
 
-The original working-source snapshot is in `.build/performance-baseline/` (ignored by Git). Run:
+For a comparison, supply a compatible baseline source tree and Swift handler. The original snapshot under `.build/performance-baseline/` was local and is ignored by Git. Run:
 
 ```sh
 node scripts/benchmark-performance.mjs .build/performance-baseline/src
