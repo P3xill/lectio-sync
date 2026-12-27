@@ -1,5 +1,5 @@
 import browser from "webextension-polyfill";
-import { schoolIdFromUrl } from "./account";
+import { isLectioActivityPath, schoolIdFromUrl } from "./account";
 
 export const MAX_LECTIO_RESPONSE_BYTES = 2_000_000;
 
@@ -52,9 +52,10 @@ export function isSupportedLectioFetchUrl(rawUrl: string, schoolId: string): boo
     const url = new URL(rawUrl);
     if (url.username || url.password || url.hash) return false;
     const path = url.pathname.toLowerCase();
+    const ids = url.searchParams.getAll("absid");
     return schoolIdFromUrl(rawUrl) === schoolId && (
       path === `/lectio/${schoolId}/skemany.aspx`
-      || path === `/lectio/${schoolId}/aktivitet/aktivitetinfo2.aspx`
+      || (isLectioActivityPath(path, schoolId) && /^\d{1,32}$/.test(ids[0] ?? "") && ids.length === 1)
     );
   } catch {
     return false;
@@ -67,7 +68,6 @@ export function parseLectioPageRequest(value: unknown, currentPageUrl: string): 
   if (
     message.type !== "LECTIO_FETCH_PAGE"
     || typeof message.url !== "string"
-    || message.url.length > 2_048
     || (message.cache !== "no-cache" && message.cache !== "no-store")
   ) return undefined;
 
@@ -119,16 +119,6 @@ export async function readLimitedLectioText(response: Response): Promise<string>
   }
 }
 
-export async function responseFromLectioFetch(response: Response): Promise<LectioPageResponse> {
-  return {
-    status: response.status,
-    ok: response.ok,
-    type: response.type,
-    url: response.url,
-    html: response.ok ? await readLimitedLectioText(response) : ""
-  };
-}
-
 function isLectioPageResponse(value: unknown, schoolId: string): value is LectioPageResponse {
   if (typeof value !== "object" || value === null) return false;
   const response = value as Record<string, unknown>;
@@ -151,7 +141,7 @@ export type LectioPageFetcher = (url: string, cache: LectioCacheMode) => Promise
 
 /** Reuse tab discovery within one sync, never page responses or login state. */
 export function createLectioPageFetcher(): LectioPageFetcher {
-  if (__TARGET_BROWSER__ !== "safari") return fetchLectioPage;
+  if (__TARGET_BROWSER__ !== "safari") return fetchLectioPageDirect;
   return createTabPageFetcher();
 }
 
@@ -203,12 +193,7 @@ function createTabPageFetcher(): LectioPageFetcher {
   };
 }
 
-export async function fetchLectioPageViaTab(url: string, cache: LectioCacheMode): Promise<LectioPageResponse> {
-  return createTabPageFetcher()(url, cache);
-}
-
-export async function fetchLectioPage(url: string, cache: LectioCacheMode): Promise<LectioPageResponse> {
-  if (__TARGET_BROWSER__ === "safari") return fetchLectioPageViaTab(url, cache);
+export async function fetchLectioPageDirect(url: string, cache: LectioCacheMode): Promise<LectioPageResponse> {
   const response = await fetch(url, {
     method: "GET",
     credentials: "include",
@@ -217,5 +202,11 @@ export async function fetchLectioPage(url: string, cache: LectioCacheMode): Prom
     referrerPolicy: "no-referrer",
     headers: { Accept: "text/html,application/xhtml+xml" }
   });
-  return responseFromLectioFetch(response);
+  return {
+    status: response.status,
+    ok: response.ok,
+    type: response.type,
+    url: response.url,
+    html: response.ok ? await readLimitedLectioText(response) : ""
+  };
 }

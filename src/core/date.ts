@@ -26,9 +26,8 @@ export function getIsoWeek(date: Date): IsoWeek {
   utc.setUTCDate(utc.getUTCDate() + 4 - day);
   const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
   const week = Math.ceil(((utc.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
-  const monday = new Date(Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day)));
-  const originalDay = monday.getUTCDay() || 7;
-  monday.setUTCDate(monday.getUTCDate() - originalDay + 1);
+  const monday = new Date(utc);
+  monday.setUTCDate(monday.getUTCDate() - 3);
   return { week, year: utc.getUTCFullYear(), monday };
 }
 

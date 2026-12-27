@@ -2,7 +2,7 @@ import { parse, type DefaultTreeAdapterMap } from "parse5";
 import type { LectioEvent, LectioTimetableOwner } from "./types";
 import { conflictingFields } from "./conflict";
 import {
-  identityFromTimetableHeader, isPersonalTimetableUrl, lectioIdentityKey, personalTimetableTitleId
+  identityFromTimetableHeader, isLectioActivityPath, isPersonalTimetableUrl, lectioIdentityKey, personalTimetableTitleId, schoolIdFromUrl
 } from "./account";
 
 type Node = DefaultTreeAdapterMap["node"];
@@ -39,10 +39,10 @@ export interface ParseScheduleOptions {
 }
 
 export interface ParsedActivityDetails {
+  structuralMarkers: number;
   title?: string;
   note?: string;
   className?: string;
-  structuralMarkers: number;
 }
 
 function isElement(node: Node): node is Element {
@@ -148,19 +148,19 @@ function elementIdentity(node: Element): string {
     .toLowerCase();
 }
 
-function directText(node: Element, readText = textContent): string {
+function directText(node: Element, readText: typeof textContent): string {
   return cleanText(children(node)
     .filter((child) => !isElement(child))
     .map(readText)
     .join(" "));
 }
 
-function valueByIdentity(document: Node, pattern: RegExp, readText = textContent): string | undefined {
+function valueByIdentity(document: Node, pattern: RegExp, readText: typeof textContent): string | undefined {
   const element = findFirst(document, (candidate) => pattern.test(elementIdentity(candidate)));
   return boundedText(element ? readText(element) : undefined, 5_000);
 }
 
-function valueBesideLabel(document: Node, pattern: RegExp, readText = textContent): string | undefined {
+function valueBesideLabel(document: Node, pattern: RegExp, readText: typeof textContent): string | undefined {
   let value: string | undefined;
   walk(document, (node, ancestors) => {
     if (value || !isElement(node) || !pattern.test(cleanText(readText(node)))) return;
@@ -188,7 +188,7 @@ function parseCompositeActivityTitle(value: string): string | undefined {
   return boundedText(parts.slice(1).join(" – "), 300);
 }
 
-function compositeActivityFields(document: Node, readText = textContent, normalize = cleanText): { title?: string; note?: string; found: boolean } {
+function compositeActivityFields(document: Node, readText: typeof textContent, normalize: typeof cleanText): { title?: string; note?: string; found: boolean } {
   const elements = findAll(document, () => true);
   const headingIndex = elements.findIndex((element) => {
     const value = normalize(readText(element));
@@ -205,7 +205,7 @@ function compositeActivityFields(document: Node, readText = textContent, normali
     const candidate = directText(element, readText);
     if (!candidate) continue;
     if (/^(Lektier|Øvrigt indhold|Materiale|Dokumenter)$/i.test(candidate)) break;
-    if (candidate === heading || heading.includes(candidate)) continue;
+    if (heading.includes(candidate)) continue;
     if (candidate.length >= 3) {
       note = boundedText(candidate, 5_000);
       break;
@@ -217,8 +217,8 @@ function compositeActivityFields(document: Node, readText = textContent, normali
 function isRecognizedLectioActivityPage(document: Node, finalUrl: string): boolean {
   try {
     const url = new URL(finalUrl);
-    const trustedPath = /^\/lectio\/\d+\/aktivitet\/(?:aktivitetforside2|aktivitetinfo2)\.aspx$/i.test(url.pathname);
-    if (url.protocol !== "https:" || url.hostname !== "www.lectio.dk" || !trustedPath) return false;
+    const schoolId = schoolIdFromUrl(finalUrl);
+    if (!schoolId || !isLectioActivityPath(url.pathname, schoolId)) return false;
 
     return Boolean(findFirst(document, (element) =>
       getAttr(element, "id") === "NiceFeaturesForAktivitetDialog"
@@ -255,33 +255,20 @@ function titleBeforeDate(lines: string[]): string | undefined {
   return boundedText(candidates.at(-1), 300);
 }
 
-function parseSourceId(href: string | undefined): string | undefined {
-  if (!href) return undefined;
-  try {
-    const url = new URL(href, "https://www.lectio.dk");
-    if (url.protocol !== "https:" || url.hostname !== "www.lectio.dk") return undefined;
-    for (const key of ["absid", "aftaleid", "ProeveholdId", "proeveholdid", "aktivitetid"]) {
-      const value = url.searchParams.get(key);
-      if (value && /^\d{1,32}$/.test(value)) return `${key.toLowerCase()}:${value}`;
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
  * The activity link without page state such as Lectio's prevurl, which names
  * the week it was shown in. The same activity seen in two weeks must be equal.
  */
-function canonicalActivityUrl(href: string | undefined): string | undefined {
+function parseActivityLink(href: string | undefined): { sourceId: string; sourceUrl: string } | undefined {
   if (!href) return undefined;
   try {
     const url = new URL(href, "https://www.lectio.dk");
     if (url.protocol !== "https:" || url.hostname !== "www.lectio.dk") return undefined;
     for (const key of ["absid", "aftaleid", "ProeveholdId", "proeveholdid", "aktivitetid"]) {
       const value = url.searchParams.get(key);
-      if (value && /^\d{1,32}$/.test(value)) return `${url.origin}${url.pathname}?${key}=${value}`;
+      if (value && /^\d{1,32}$/.test(value)) {
+        return { sourceId: `${key.toLowerCase()}:${value}`, sourceUrl: `${url.origin}${url.pathname}?${key}=${value}` };
+      }
     }
     return undefined;
   } catch {
@@ -331,7 +318,7 @@ function parseDateTime(tooltip: string, fallbackDay?: string): { start: string; 
   return makeRange(date, date, timeOnly[1]!, timeOnly[2]!, timeOnly[3]!, timeOnly[4]!);
 }
 
-function eventTitle(node: Element, lines: string[]): string {
+function eventTitle(node: Element, lines: string[], tooltipHold: string | undefined): string {
   const explicitTitle = valueAfterLabel(lines, /^(?:Aktivitets)?Titel\s*:/i);
   if (explicitTitle) return boundedText(explicitTitle, 300) ?? "Lectio module";
   const tooltipTitle = titleBeforeDate(lines);
@@ -340,8 +327,7 @@ function eventTitle(node: Element, lines: string[]): string {
   const fromContent = content ? cleanText(textContent(content)) : "";
   if (fromContent) return boundedText(fromContent.split("\n").at(-1), 300) ?? "Lectio module";
 
-  const hold = valueAfterLabel(lines, /^Hold\s*:/i);
-  if (hold) return boundedText(hold, 300) ?? "Lectio module";
+  if (tooltipHold) return tooltipHold;
 
   const titleLine = lines.find((line) =>
     !/^(Aflyst!|Ændret!|\d{1,2}\/\d{1,2}-\d{4}|Hold\s*:|Lærer.*:|Lokale.*:|Lektier\s*:)/i.test(line)
@@ -390,7 +376,7 @@ type TooltipShape = "FULL" | "DATE-CLOCK" | "DATE" | "DATES" | "CLOCK" | "CLOCKS
 /** Describe an entry's structure only. Never include its text, link or IDs. */
 function entryLinkShape(node: Element): "LINK-ID" | "LINK-NOID" | "ID-ATTR" | "NO-LINK" {
   const href = getAttr(node, "href");
-  if (href !== undefined) return parseSourceId(href) ? "LINK-ID" : "LINK-NOID";
+  if (href !== undefined) return parseActivityLink(href) ? "LINK-ID" : "LINK-NOID";
   const idAttribute = node.attrs.some(({ name, value }) =>
     !["class", "data-tooltip", "data-additionalinfo"].includes(name)
     && (ACTIVITY_ID_PATTERN.test(name) || ACTIVITY_ID_PATTERN.test(value)));
@@ -506,9 +492,8 @@ function parseBrick(node: Element, date: string | undefined): LectioEvent | unde
   const tooltip = cleanText(getAttr(node, "data-tooltip") ?? getAttr(node, "data-additionalinfo") ?? "");
   const lines = tooltip.split("\n").map((line) => line.trim()).filter(Boolean);
   const dateTime = parseDateTime(tooltip, date);
-  const href = getAttr(node, "href");
-  const sourceId = parseSourceId(href);
-  if (!dateTime || !sourceId || !date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return undefined;
+  const link = parseActivityLink(getAttr(node, "href"));
+  if (!dateTime || !link || !date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return undefined;
   // A continuation brick can be visible on a later day, but never outside
   // the interval attested by that brick and the verified timetable.
   if (dateTime.start >= `${date}T24:00:00` || dateTime.end <= `${date}T00:00:00`) return undefined;
@@ -533,32 +518,35 @@ function parseBrick(node: Element, date: string | undefined): LectioEvent | unde
   const metadataConflict = Boolean(visible && tooltipHold && visible.className !== tooltipHold);
 
   return {
-    sourceId,
-    title: visible?.title ?? eventTitle(node, lines),
+    sourceId: link.sourceId,
+    title: visible?.title ?? eventTitle(node, lines, tooltipHold),
     note: metadataConflict ? undefined : note,
     ...(metadataConflict ? { metadataConflict: true } : {}),
     start: dateTime.start,
     end: dateTime.end,
-    className: visible?.className ?? boundedText(valueAfterLabel(lines, /^Hold\s*:/i), 300),
+    className: visible?.className ?? tooltipHold,
     location: visible?.location ?? boundedText(valueAfterLabel(lines, /^Lokale(?:r)?\s*:/i), 300),
     teacher: visible?.teacher ?? boundedText(valueAfterLabel(lines, /^Lærer(?:e)?\s*:/i), 300),
     homework: metadataConflict ? undefined : homework,
     status,
-    sourceUrl: canonicalActivityUrl(href)
+    sourceUrl: link.sourceUrl
   };
 }
 
-export function parseLectioActivityDetails(
-  html: string,
-  finalUrl = "https://www.lectio.dk/lectio/"
-): ParsedActivityDetails {
+function checkAuthentication(html: string, finalUrl: string): void {
   if (/broker\.unilogin\.dk|nemlog-in\.mitid\.dk|login\.aspx/i.test(finalUrl)) {
     throw new LectioParserError("AUTH_REQUIRED", "Lectio authentication is required.");
   }
   if (/Loginvælger|Vælg login|Du er ikke logget ind|Log ind med MitID/i.test(html)) {
     throw new LectioParserError("AUTH_REQUIRED", "Lectio authentication is required.");
   }
+}
 
+export function parseLectioActivityDetails(
+  html: string,
+  finalUrl = "https://www.lectio.dk/lectio/"
+): ParsedActivityDetails {
+  checkAuthentication(html, finalUrl);
   const document = parse(html) as Node;
   const nodeCount = validateDocumentComplexity(document);
   const readText = nodeCount > 128 ? indexText(document) : textContent;
@@ -593,26 +581,19 @@ export function parseLectioActivityDetails(
     throw new LectioParserError("UNEXPECTED_PAGE", "Lectio returned an unrecognized activity page.");
   }
   return {
+    structuralMarkers,
     title: boundedText(title, 300),
     note: boundedText(note, 5_000),
-    className: valueBesideLabel(document, /^hold\s*:?$/i, readText),
-    structuralMarkers
+    className: valueBesideLabel(document, /^hold\s*:?$/i, readText)
   };
 }
 
 export function parseLectioSchedule(
   html: string, finalUrl = "https://www.lectio.dk/lectio/", expectedAccount?: LectioTimetableOwner, options: ParseScheduleOptions = {}
 ): ParsedSchedule {
-  if (/broker\.unilogin\.dk|nemlog-in\.mitid\.dk|login\.aspx/i.test(finalUrl)) {
-    throw new LectioParserError("AUTH_REQUIRED", "Lectio authentication is required.");
-  }
-  if (/Loginvælger|Vælg login|Du er ikke logget ind|Log ind med MitID/i.test(html)) {
-    throw new LectioParserError("AUTH_REQUIRED", "Lectio authentication is required.");
-  }
-
+  checkAuthentication(html, finalUrl);
   const document = parse(html) as Node;
   const events: LectioEvent[] = [];
-  let structuralMarkers = 0;
   let scheduleTables = 0;
   let datedCells = 0;
   const dates = new Set<string>();
@@ -647,14 +628,12 @@ export function parseLectioSchedule(
         }
         personalForm = form;
       }
-      structuralMarkers += 1;
     }
     if (node.tagName === "td" && getAttr(node, "data-date")) {
       const table = ancestors.findLast(ancestor => ancestor.tagName === "table");
       if (table && hasClass(table, "s2skema")) {
         datedCells += 1;
         dates.add(getAttr(node, "data-date")!);
-        structuralMarkers += 1;
       }
     }
     if (node.tagName === "a" && (hasClass(node, "s2skemabrik") || hasClass(node, "s2bgbox"))) {
@@ -736,5 +715,5 @@ export function parseLectioSchedule(
     }
     deduplicated.set(event.sourceId, event);
   }
-  return { events: [...deduplicated.values()], dates: [...dates], structuralMarkers, untrackedMarkers, skippedClockRows, uncertainDates: [...uncertainDates] };
+  return { events: [...deduplicated.values()], dates: [...dates], structuralMarkers: scheduleTables + datedCells, untrackedMarkers, skippedClockRows, uncertainDates: [...uncertainDates] };
 }

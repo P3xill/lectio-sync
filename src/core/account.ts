@@ -10,6 +10,11 @@ export function schoolIdFromUrl(rawUrl: string): string | undefined {
   }
 }
 
+export function isLectioActivityPath(pathname: string, schoolId: string): boolean {
+  const match = /^\/lectio\/(\d+)\/aktivitet\/aktivitet(?:forside|info)2\.aspx$/i.exec(pathname);
+  return match !== null && match[1] === schoolId;
+}
+
 /** Reject ambiguous identities instead of guessing which timetable to sync. */
 export function lectioIdentity(value: { studentId?: unknown; teacherId?: unknown }): LectioIdentity | undefined {
   const valid = (id: unknown): id is string => typeof id === "string" && /^\d{1,32}$/.test(id);

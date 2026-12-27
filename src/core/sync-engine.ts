@@ -1,4 +1,4 @@
-import { hasVerifiedLectioBinding, isPersonalTimetableUrl, lectioIdentityKey } from "./account";
+import { hasVerifiedLectioBinding, isLectioActivityPath, isPersonalTimetableUrl, lectioIdentityKey } from "./account";
 import type { LectioTimetableOwner } from "./types";
 import browser from "webextension-polyfill";
 import { addWeeks, copenhagenDayStart, formatCopenhagenDateTime, getFetchWeekOffsets, getIsoWeek, isoWeekKey, lectioWeekValue, nextSkippedClockWeeks } from "./date";
@@ -361,15 +361,11 @@ function trustedActivityUrl(rawUrl: string | undefined, schoolId: string, source
   if (!rawUrl) return undefined;
   try {
     const url = new URL(rawUrl);
-    const expectedPrefix = `/lectio/${encodeURIComponent(schoolId)}/aktivitet/`.toLowerCase();
-    const pathname = url.pathname.toLowerCase();
-    const allowedPage = pathname === `${expectedPrefix}aktivitetforside2.aspx`
-      || pathname === `${expectedPrefix}aktivitetinfo2.aspx`;
     const expectedAbsId = sourceId.startsWith("absid:") ? sourceId.slice("absid:".length) : undefined;
     if (
       url.protocol !== "https:"
       || url.hostname !== "www.lectio.dk"
-      || !allowedPage
+      || !isLectioActivityPath(url.pathname, schoolId)
       || !expectedAbsId
       || url.searchParams.get("absid") !== expectedAbsId
     ) return undefined;
@@ -380,7 +376,7 @@ function trustedActivityUrl(rawUrl: string | undefined, schoolId: string, source
 }
 
 async function fetchActivityDetails(event: LectioEvent, schoolId: string, fetchLectioPage: LectioPageFetcher): Promise<LectioEvent> {
-  if (event.metadataConflict || !event.sourceId.startsWith("absid:")) return event;
+  if (event.metadataConflict) return event;
   const url = trustedActivityUrl(event.sourceUrl, schoolId, event.sourceId);
   if (!url) return event;
 
