@@ -68,14 +68,18 @@ await measure('13-week sync, one unique event, 15ms simulated Lectio latency', a
 await measure('13-week unchanged sync, 260 unique events, 15ms simulated Lectio latency', async ({ bundle, api }) => {
   const firstDay = new Date('2026-09-30T10:00:00Z');
   const weeks = new Map();
+  const expectedIds = new Set();
   for (let offset = 0; offset < 13; offset++) {
     const day = api.addWeeks(firstDay, offset);
     const week = api.lectioWeekValue(day);
     const tooltipDate = `${day.getUTCDate()}/${day.getUTCMonth() + 1}-${day.getUTCFullYear()}`;
     const html = schedule.replace('2026-09-30', day.toISOString().slice(0, 10))
       .replace('30/9-2026', tooltipDate)
-      .replace(/<a .*?<\/a>/, brick => Array.from({ length: 20 }, (_, i) =>
-        brick.replace('absid=123', `absid=${week}${i}`)).join(''));
+      .replace(/<a .*?<\/a>/, brick => Array.from({ length: 20 }, (_, i) => {
+        const id = `${week}${i}`;
+        expectedIds.add(id);
+        return brick.replace('absid=123', `absid=${id}`);
+      }).join(''));
     weeks.set(week, html);
   }
   const h = fixture(bundle, { now: () => firstDay.getTime(), state: { settings: { horizonWeeks: 12 } }, fetch: async url => {
@@ -96,7 +100,8 @@ await measure('13-week unchanged sync, 260 unique events, 15ms simulated Lectio 
   assert.equal(h.requests.filter(r => r.url.includes('SkemaNy.aspx')).length, 13);
   const activities = h.requests.filter(r => r.url.includes('/aktivitet/'));
   assert.equal(activities.length, 260);
-  assert.equal(new Set(activities.map(r => new URL(r.url).searchParams.get('absid'))).size, 260);
+  assert.equal(expectedIds.size, 260);
+  assert.deepEqual(new Set(activities.map(r => new URL(r.url).searchParams.get('absid'))), expectedIds);
   assert.equal(summary.unchanged, 260);
 });
 await measure('Display date formatting', ({ api }) => api.formatDisplayDateTime(new Date('2026-10-02T12:00:00Z')), 1000);
