@@ -1,4 +1,5 @@
 import { schedulePage, fixedDate } from './lectio-response.mjs';
+import { existsSync } from 'node:fs';
 import vm from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { build } from 'esbuild';
@@ -11,7 +12,9 @@ export const activity = `<div id="NiceFeaturesForAktivitetDialog"><div><b>Hold:<
 
 export async function compileFixture(root = 'src', target = 'chrome', options = {}) {
   const modules = ['reconcile', 'parser', 'storage', 'calendar-event', 'calendar-adapter', 'crypto', 'google-calendar', 'safari-calendar', 'lectio-session', 'sync-engine', 'date', 'repair', 'calendar-content'];
-  if (root === 'src') modules.push('concurrency', 'brave-oauth', 'firefox-oauth');
+  for (const name of ['concurrency', 'brave-oauth', 'firefox-oauth']) {
+    if (existsSync(resolve(root, 'core', name + '.ts'))) modules.push(name);
+  }
   const contents = options.content || options.startup
     ? `import ${JSON.stringify(resolve(root, options.content ? "content.ts" : "background.ts"))};`
     : modules.map((name, i) => `import * as m${i} from ${JSON.stringify(resolve(root, 'core', name + '.ts'))};`).join('\n')

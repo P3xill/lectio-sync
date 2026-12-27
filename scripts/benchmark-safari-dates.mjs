@@ -1,5 +1,5 @@
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 
 const current = await readFile('safari-native/SafariWebExtensionHandler.swift', 'utf8');
@@ -33,9 +33,8 @@ ${baseline ? 'let before = measure {\n    let parser = Baseline()\n    for _ in 
 `;
 await mkdir('.build', { recursive: true });
 await writeFile('.build/performance-safari-dates.swift', code);
-const compile = spawnSync('xcrun', ['swiftc', '-O', '.build/performance-safari-dates.swift', '-o', '.build/performance-safari-dates'], { encoding: 'utf8' });
-if (compile.status !== 0) throw new Error(compile.stderr);
-const run = spawnSync(resolve('.build/performance-safari-dates'), [], { encoding: 'utf8' });
-if (run.status !== 0) throw new Error(run.stderr);
-console.log(run.stdout.trim());
-await writeFile('.build/performance-safari-date-results.json', run.stdout);
+const executable = resolve('.build/performance-safari-dates');
+execFileSync('xcrun', ['swiftc', '-O', '.build/performance-safari-dates.swift', '-o', executable]);
+const output = execFileSync(executable, { encoding: 'utf8' });
+console.log(output.trim());
+await writeFile('.build/performance-safari-date-results.json', output);
