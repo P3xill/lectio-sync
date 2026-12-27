@@ -1,41 +1,22 @@
 import { build } from "esbuild";
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { loadEnvFile } from "node:process";
-
-try {
-  loadEnvFile(resolve(".env"));
-} catch (error) {
-  if (error?.code !== "ENOENT") throw error;
-}
-
-const target = process.argv[2];
-if (!new Set(["chrome", "firefox", "safari"]).has(target)) {
-  throw new Error("Usage: node scripts/build-extension.mjs <chrome|firefox|safari>");
-}
-
-// Chrome and Brave share one distributable. A local Brave override must
-// never send Chrome users through the Web OAuth callback.
-const chromiumOauthMode = target === "chrome" ? "auto" : process.env.CHROMIUM_OAUTH_MODE ?? "auto";
-if (!new Set(["auto", "brave", "chrome"]).has(chromiumOauthMode)) {
-  throw new Error("CHROMIUM_OAUTH_MODE must be auto, brave, or chrome.");
-}
+import { clientIdPattern, target } from "./build-config.mjs";
 
 const firefoxClientId = process.env.GOOGLE_FIREFOX_OAUTH_CLIENT_ID
   ?? "REPLACE_WITH_FIREFOX_DESKTOP_OAUTH_CLIENT_ID.apps.googleusercontent.com";
 const firefoxClientSecret = process.env.GOOGLE_FIREFOX_OAUTH_CLIENT_SECRET
   ?? "REPLACE_WITH_FIREFOX_DESKTOP_OAUTH_CLIENT_SECRET";
-const desktopClientIdPattern = /^\d{6,}-[a-z0-9_-]+\.apps\.googleusercontent\.com$/iu;
 if (
   target === "firefox"
-  && process.env.GOOGLE_FIREFOX_OAUTH_CLIENT_ID
-  && !desktopClientIdPattern.test(firefoxClientId)
+  && process.env.GOOGLE_FIREFOX_OAUTH_CLIENT_ID !== undefined
+  && !clientIdPattern.test(firefoxClientId)
 ) {
   throw new Error("GOOGLE_FIREFOX_OAUTH_CLIENT_ID must be a valid Google Desktop OAuth client ID.");
 }
 if (
   target === "firefox"
-  && process.env.GOOGLE_FIREFOX_OAUTH_CLIENT_SECRET
+  && process.env.GOOGLE_FIREFOX_OAUTH_CLIENT_SECRET !== undefined
   && !/^GOCSPX-[A-Za-z0-9_-]{20,}$/u.test(firefoxClientSecret)
 ) {
   throw new Error("GOOGLE_FIREFOX_OAUTH_CLIENT_SECRET must be the issued Google Desktop OAuth client secret.");
@@ -46,7 +27,7 @@ const braveClientId = process.env.GOOGLE_BRAVE_OAUTH_CLIENT_ID
 if (
   target === "chrome"
   && process.env.GOOGLE_BRAVE_OAUTH_CLIENT_ID !== undefined
-  && !desktopClientIdPattern.test(braveClientId)
+  && !clientIdPattern.test(braveClientId)
 ) {
   throw new Error("GOOGLE_BRAVE_OAUTH_CLIENT_ID must be a valid Google Web application OAuth client ID.");
 }
@@ -63,7 +44,8 @@ const shared = {
   target: target === "safari" ? ["safari16"] : target === "firefox" ? ["firefox121"] : ["chrome120"],
   define: {
     __TARGET_BROWSER__: JSON.stringify(target),
-    __CHROMIUM_OAUTH_MODE__: JSON.stringify(chromiumOauthMode),
+    // The Chrome package serves both browsers and must detect Brave at runtime.
+    __CHROMIUM_OAUTH_MODE__: JSON.stringify("auto"),
     __GOOGLE_FIREFOX_OAUTH_CLIENT_ID__: JSON.stringify(firefoxClientId),
     __GOOGLE_FIREFOX_OAUTH_CLIENT_SECRET__: JSON.stringify(firefoxClientSecret),
     __GOOGLE_BRAVE_OAUTH_CLIENT_ID__: JSON.stringify(braveClientId)
@@ -78,9 +60,14 @@ await Promise.all([
 ]);
 
 let popup = await readFile("src/popup/popup.html", "utf8");
-popup = popup
-  .replace('<link rel="stylesheet" href="./styles.css" />', '<link rel="stylesheet" href="popup.css" />')
-  .replace('<script type="module" src="./main.ts"></script>', '<script src="popup.js"></script>');
+for (const [source, replacement, asset] of [
+  ['<link rel="stylesheet" href="./styles.css" />', '<link rel="stylesheet" href="popup.css" />', "popup.css"],
+  ['<script type="module" src="./main.ts"></script>', '<script src="popup.js"></script>', "popup.js"]
+]) {
+  if (popup.split(source).length !== 2) throw new Error(`Expected one popup entry for ${asset}.`);
+  await access(resolve(outdir, asset));
+  popup = popup.replace(source, replacement);
+}
 await writeFile(`${outdir}/popup.html`, popup);
 
 await cp("public/icons", `${outdir}/icons`, { recursive: true });
