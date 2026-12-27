@@ -43,16 +43,18 @@ test('Safari enriches both activity paths through the content script and reuses 
 
 test('Safari rejects invalid activity requests before fetching', () => {
   const tab = signedInTab();
-  const path = school + '/aktivitet/aktivitetforside2.aspx';
-  const valid = path + '?absid=123';
-  for (const url of [
-    valid.replace('https:', 'http:'), valid.replace('www.', 'other.'),
-    valid.replace('www.', 'user@www.'), valid.replace('.dk/', '.dk:8443/'),
-    valid.replace('/148/', '/149/'), valid.replace('forside2', 'forside3'),
-    valid + '#fragment', valid + '&extra=' + 'x'.repeat(2048),
-    path, path + '?absid=abc', valid + '&absid=456'
-  ]) {
-    assert.equal(tab.send({ type: 'LECTIO_FETCH_PAGE', url, cache: 'no-cache' }), undefined, url);
+  for (const page of ['aktivitetinfo2', 'aktivitetforside2']) {
+    const path = school + '/aktivitet/' + page + '.aspx';
+    const valid = path + '?absid=123';
+    for (const url of [
+      valid.replace('https:', 'http:'), valid.replace('www.', 'other.'),
+      valid.replace('www.', 'user@www.'), valid.replace('.dk/', '.dk:8443/'),
+      valid.replace('/148/', '/149/'), valid.replace('2.aspx', '3.aspx'),
+      valid + '#fragment', valid + '&extra=' + 'x'.repeat(2048),
+      path, path + '?absid=abc', path + '?absid=' + '1'.repeat(33), valid + '&absid=456'
+    ]) {
+      assert.equal(tab.send({ type: 'LECTIO_FETCH_PAGE', url, cache: 'no-cache' }), undefined, url);
+    }
   }
   assert.equal(tab.requests.length, 0);
 });
