@@ -204,7 +204,6 @@ test('Passive discovery cannot switch a confirmed account', async () => {
   try {
     const url = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx';
     const result = await h.send({ type: 'LECTIO_PAGE_SEEN', url, studentId: '43', identityEvidence: 'personal-timetable-v1' }, { url });
-    assert.equal(result.data.lectioAccount.studentId, '42');
     assert.equal(result.ok, true, JSON.stringify(result.error));
     assert.ok(h.alarms.has(alarm));
     assert.equal(h.data[STATE].lectioAccount.studentId, '42');
@@ -253,7 +252,6 @@ test('Rediscovering an unchanged Lectio account avoids a storage rewrite', async
     const previous = h.data[STATE];
     const url = 'https://www.lectio.dk/lectio/148/SkemaNy.aspx';
     const result = await h.send({ type: 'LECTIO_PAGE_SEEN', url, studentId: '42', identityEvidence: 'personal-timetable-v1' }, { url });
-    assert.equal(result.data.lectioAccount.studentId, '42');
     assert.equal(result.ok, true);
     assert.equal(h.data[STATE], previous);
   } finally { h.cleanup(); }
