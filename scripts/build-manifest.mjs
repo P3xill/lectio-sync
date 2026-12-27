@@ -1,17 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { loadEnvFile } from "node:process";
-
-try {
-  loadEnvFile(resolve(".env"));
-} catch (error) {
-  if (error?.code !== "ENOENT") throw error;
-}
-
-const target = process.argv[2];
-if (!new Set(["chrome", "firefox", "safari"]).has(target)) {
-  throw new Error("Usage: node scripts/build-manifest.mjs <chrome|firefox|safari>");
-}
+import { clientIdPattern, target } from "./build-config.mjs";
 
 const templatePath = resolve(`manifests/manifest.${target}.json`);
 const outputPath = resolve(`dist/${target}/manifest.json`);
@@ -22,7 +11,7 @@ if (target === "chrome") {
     "REPLACE_WITH_CHROME_EXTENSION_OAUTH_CLIENT_ID.apps.googleusercontent.com";
   if (
     process.env.GOOGLE_OAUTH_CLIENT_ID !== undefined
-    && !/^\d{6,}-[a-z0-9_-]+\.apps\.googleusercontent\.com$/iu.test(clientId)
+    && !clientIdPattern.test(clientId)
   ) {
     throw new Error("GOOGLE_OAUTH_CLIENT_ID must be a valid Google Chrome Extension OAuth client ID.");
   }

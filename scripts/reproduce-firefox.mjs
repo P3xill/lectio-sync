@@ -3,6 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { extensionFiles } from './package-files.mjs';
 
 const archive = process.argv[2] && resolve(process.argv[2]);
 if (!archive) throw new Error('Usage: node scripts/reproduce-firefox.mjs /path/to/submitted-firefox.zip');
@@ -15,19 +16,19 @@ if (ids.length !== 1 || credentials.length !== 1) {
 }
 const env = { ...process.env,
   GOOGLE_FIREFOX_OAUTH_CLIENT_ID: ids[0],
-  GOOGLE_FIREFOX_OAUTH_CLIENT_SECRET: credentials[0],
-  CHROMIUM_OAUTH_MODE: 'brave'
+  GOOGLE_FIREFOX_OAUTH_CLIENT_SECRET: credentials[0]
 };
 execFileSync(process.execPath, ['scripts/build-extension.mjs', 'firefox'], { env, stdio: 'inherit' });
 execFileSync(process.execPath, ['scripts/build-manifest.mjs', 'firefox'], { env, stdio: 'inherit' });
-const entries = execFileSync('unzip', ['-Z1', archive], { encoding: 'utf8' }).trim().split('\n');
-let compared = 0;
-for (const entry of entries) {
-  if (entry.endsWith('/')) continue;
-  if (entry.startsWith('/') || entry.split('/').includes('..')) throw new Error('Invalid archive path.');
+const entries = execFileSync('unzip', ['-Z1', archive], { encoding: 'utf8' })
+  .split('\n').filter(name => name && !name.endsWith('/')).sort();
+const expected = extensionFiles('dist/firefox');
+if (entries.length !== expected.length || entries.some((name, i) => name !== expected[i])) {
+  throw new Error('Firefox archive file list differs from the rebuilt package.');
+}
+for (const entry of expected) {
   if (!extract(entry).equals(await readFile(resolve('dist/firefox', entry)))) {
     throw new Error(`Reproduction differs: ${entry}`);
   }
-  compared++;
 }
-console.log(`Firefox reproduction verified: ${compared} packaged files match byte-for-byte.`);
+console.log(`Firefox reproduction verified: ${expected.length} packaged files match byte-for-byte.`);
