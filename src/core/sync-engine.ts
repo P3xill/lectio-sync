@@ -136,21 +136,14 @@ function markCalendarMayHaveChanged(error: SafeError): SafeError {
   };
 }
 
-function lectioParserErrorCode(error: unknown): "AUTH_REQUIRED" | "UNEXPECTED_PAGE" | undefined {
-  if (typeof error === "object" && error && "code" in error) {
-    const code = (error as { code?: unknown }).code;
-    if (code === "AUTH_REQUIRED" || code === "UNEXPECTED_PAGE") return code;
-  }
-  const message = String(error);
-  if (/Lectio authentication is required/i.test(message)) return "AUTH_REQUIRED";
-  if (/unrecognized activity page|without schedule markers/i.test(message)) return "UNEXPECTED_PAGE";
-  return undefined;
+function isAuthenticationError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "AUTH_REQUIRED";
 }
 
 function groupConsecutive(offsets: number[]): number[][] {
-  const sorted = [...new Set(offsets)].sort((a, b) => a - b);
+  // getFetchWeekOffsets returns ascending offsets, including the rotating week.
   const groups: number[][] = [];
-  for (const offset of sorted) {
+  for (const offset of offsets) {
     const last = groups.at(-1);
     if (!last || offset !== (last.at(-1) ?? offset) + 1) groups.push([offset]);
     else last.push(offset);
@@ -179,31 +172,33 @@ export function uniqueLectioEvents(events: LectioEvent[]): LectioEvent[] {
   return [...unique.values()];
 }
 
+async function readLectioPage(fetchPage: LectioPageFetcher, url: string, kind: "schedule" | "activity") {
+  let response;
+  try {
+    response = await fetchPage(url, kind === "schedule" ? "no-store" : "no-cache");
+  } catch (error) {
+    if (error instanceof LectioPageTooLargeError) throw makeSafeError("LECTIO_UNEXPECTED_PAGE", error.message);
+    const message = error instanceof LectioSessionTabError ? error.message
+      : kind === "activity" ? "A Lectio activity page could not be reached." : "Lectio could not be reached.";
+    throw makeSafeError("LECTIO_NETWORK", message, String(error));
+  }
+  if (response.type === "opaqueredirect" || response.status === 0 || (response.status >= 300 && response.status < 400)) {
+    throw makeSafeError("LECTIO_AUTH_REQUIRED", "Your Lectio login has expired.");
+  }
+  if (!response.ok) {
+    const suffix = kind === "activity" ? " for an activity page" : "";
+    throw makeSafeError("LECTIO_NETWORK", `Lectio returned HTTP ${response.status}${suffix}.`);
+  }
+  return response;
+}
+
 async function readScheduleWeek(
   account: LectioTimetableOwner, weekDate: Date, fetchLectioPage: LectioPageFetcher, ownerOnly: boolean
 ): Promise<ParsedSchedule> {
   const params = new URLSearchParams({ week: lectioWeekValue(weekDate) });
   const url = `https://www.lectio.dk/lectio/${encodeURIComponent(account.schoolId)}/SkemaNy.aspx?${params}`;
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let response;
-    try {
-      response = await fetchLectioPage(url, "no-store");
-    } catch (error) {
-      if (error instanceof LectioPageTooLargeError) {
-        throw makeSafeError("LECTIO_UNEXPECTED_PAGE", error.message);
-      }
-      if (error instanceof LectioSessionTabError) {
-        throw makeSafeError("LECTIO_NETWORK", error.message, String(error));
-      }
-      throw makeSafeError("LECTIO_NETWORK", "Lectio could not be reached.", String(error));
-    }
-
-    if (response.type === "opaqueredirect" || response.status === 0 || (response.status >= 300 && response.status < 400)) {
-      throw makeSafeError("LECTIO_AUTH_REQUIRED", "Your Lectio login has expired.");
-    }
-    if (!response.ok) {
-      throw makeSafeError("LECTIO_NETWORK", `Lectio returned HTTP ${response.status}.`);
-    }
+    const response = await readLectioPage(fetchLectioPage, url, "schedule");
 
     try {
       // parse5 is substantial; initialize it only when a sync has HTML to parse.
@@ -216,8 +211,9 @@ async function readScheduleWeek(
         throw new Error("Lectio returned a different timetable than requested.");
       }
       const parsed = parseLectioSchedule(response.html, response.url, account, { ownerOnly });
-      const from = getIsoWeek(weekDate).monday.toISOString().slice(0, 10);
-      const through = addWeeks(getIsoWeek(weekDate).monday, 1).toISOString().slice(0, 10);
+      const { monday } = getIsoWeek(weekDate);
+      const from = monday.toISOString().slice(0, 10);
+      const through = addWeeks(monday, 1).toISOString().slice(0, 10);
       if (parsed.dates.length === 0
         || parsed.dates.some(date => !/^\d{4}-\d{2}-\d{2}$/.test(date) || date < from || date >= through)
         || parsed.events.some(event => event.end <= `${from}T00:00:00` || event.start >= `${through}T00:00:00`)) {
@@ -225,7 +221,7 @@ async function readScheduleWeek(
       }
       return parsed;
     } catch (error) {
-      if (lectioParserErrorCode(error) === "AUTH_REQUIRED") {
+      if (isAuthenticationError(error)) {
         throw makeSafeError("LECTIO_AUTH_REQUIRED", "Your Lectio login has expired.");
       }
       if (attempt === 0) continue;
@@ -380,25 +376,7 @@ async function fetchActivityDetails(event: LectioEvent, schoolId: string, fetchL
   const url = trustedActivityUrl(event.sourceUrl, schoolId, event.sourceId);
   if (!url) return event;
 
-  let response;
-  try {
-    response = await fetchLectioPage(url, "no-cache");
-  } catch (error) {
-    if (error instanceof LectioPageTooLargeError) {
-      throw makeSafeError("LECTIO_UNEXPECTED_PAGE", error.message);
-    }
-    if (error instanceof LectioSessionTabError) {
-      throw makeSafeError("LECTIO_NETWORK", error.message, String(error));
-    }
-    throw makeSafeError("LECTIO_NETWORK", "A Lectio activity page could not be reached.", String(error));
-  }
-
-  if (response.type === "opaqueredirect" || response.status === 0 || (response.status >= 300 && response.status < 400)) {
-    throw makeSafeError("LECTIO_AUTH_REQUIRED", "Your Lectio login has expired.");
-  }
-  if (!response.ok) {
-    throw makeSafeError("LECTIO_NETWORK", `Lectio returned HTTP ${response.status} for an activity page.`);
-  }
+  const response = await readLectioPage(fetchLectioPage, url, "activity");
 
   try {
     const { parseLectioActivityDetails } = await import("./parser");
@@ -416,7 +394,7 @@ async function fetchActivityDetails(event: LectioEvent, schoolId: string, fetchL
       note: details.note ?? event.note
     };
   } catch (error) {
-    if (lectioParserErrorCode(error) === "AUTH_REQUIRED") {
+    if (isAuthenticationError(error)) {
       throw makeSafeError("LECTIO_AUTH_REQUIRED", "Your Lectio login has expired.");
     }
     throw makeSafeError("LECTIO_UNEXPECTED_PAGE", "Lectio returned an unexpected activity page.", String(error));
@@ -491,12 +469,9 @@ async function resetSyncAlarm(intervalMinutes: number): Promise<string> {
   return new Date(Date.now() + intervalMinutes * 60_000).toISOString();
 }
 
-export async function scheduleNextSync(state?: ExtensionState): Promise<void> {
-  const current = state ?? await getState();
-  const nextSyncAt = await resetSyncAlarm(current.settings.intervalMinutes);
-  await patchState({
-    nextSyncAt
-  });
+export async function scheduleNextSync(state: ExtensionState): Promise<void> {
+  const nextSyncAt = await resetSyncAlarm(state.settings.intervalMinutes);
+  await patchState({ nextSyncAt });
 }
 
 export async function connectCalendar(interactive = true, existingCalendarId?: string): Promise<ExtensionState> {
@@ -727,7 +702,10 @@ async function performSync(
       const snapshot = nextSnapshots[event.sourceId];
       if (!reconciled.has(event) && snapshot?.missingStreak) nextSnapshots[event.sourceId] = { ...snapshot, missingStreak: 0 };
     }
+    // Reconciliation already populated every desired event. Only excluded
+    // cancellations still need their status recorded for future notifications.
     for (const event of calendarSource) {
+      if (state.settings.cancellationMode !== "remove" || event.lectioStatus !== "cancelled") continue;
       const snapshot = nextSnapshots[event.sourceId];
       nextSnapshots[event.sourceId] = {
         fingerprint: event.fingerprint,
@@ -800,21 +778,10 @@ async function performSync(
         current => assertCurrentSyncState(current, identity, false));
     }
     await assertSyncIdentity(identity, false);
-    let summary: SyncSummary;
-    try {
-      summary = await adapter.apply(activeCalendarId, reconciliation.operations, async () => {
-        await assertSyncIdentity(identity, calendarMutationStarted);
-        calendarMutationStarted = true;
-      });
-    } catch (error) {
-      if (__TARGET_BROWSER__ === "safari" || !calendarMutationStarted) throw error;
-      const interrupted = errorFromUnknown(error);
-      throw {
-        ...interrupted,
-        message: "Calendar synchronization was interrupted. Some changes may have been applied; the next sync will reconcile them.",
-        calendarMayHaveChanged: true
-      } satisfies SafeError;
-    }
+    const summary = await adapter.apply(activeCalendarId, reconciliation.operations, async () => {
+      await assertSyncIdentity(identity, calendarMutationStarted);
+      calendarMutationStarted = true;
+    });
     await assertSyncIdentity(identity, calendarMutationStarted);
 
     const nextSyncAt = await resetSyncAlarm(state.settings.intervalMinutes);
@@ -866,21 +833,16 @@ export function runSync(fullHorizon = false): Promise<SyncSummary> {
     if (queuedFullSync) return queuedFullSync;
 
     const precedingSync = activeSync;
-    const queued = precedingSync.then(
-      () => {
-        clearActiveSync(precedingSync);
-        return runSync(true);
-      },
-      () => {
-        clearActiveSync(precedingSync);
-        return runSync(true);
-      }
-    );
+    const startFullSync = () => {
+      clearActiveSync(precedingSync);
+      return runSync(true);
+    };
+    const queued = precedingSync.then(startFullSync, startFullSync);
     queuedFullSync = queued;
-    void queued.then(
-      () => { if (queuedFullSync === queued) queuedFullSync = undefined; },
-      () => { if (queuedFullSync === queued) queuedFullSync = undefined; }
-    );
+    const clearQueued = () => {
+      if (queuedFullSync === queued) queuedFullSync = undefined;
+    };
+    void queued.then(clearQueued, clearQueued);
     return queued;
   }
 
@@ -889,10 +851,8 @@ export function runSync(fullHorizon = false): Promise<SyncSummary> {
     : performSync(fullHorizon);
   activeSync = sync;
   activeSyncCoversFullHorizon = fullHorizon;
-  void sync.then(
-    () => clearActiveSync(sync),
-    () => clearActiveSync(sync)
-  );
+  const clear = () => clearActiveSync(sync);
+  void sync.then(clear, clear);
   return sync;
 }
 
