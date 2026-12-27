@@ -6,7 +6,7 @@ import {
 import {
   parseLectioPageRequest,
   readLimitedLectioText,
-  responseFromLectioFetch,
+  fetchLectioPageDirect,
   type LectioDiscoveryResponse
 } from "./core/lectio-session";
 import type { RuntimeMessage } from "./core/types";
@@ -61,12 +61,5 @@ browser.runtime.onMessage.addListener((value: unknown) => {
   const request = parseLectioPageRequest(value, location.href);
   if (!request) return undefined;
 
-  return fetch(request.url, {
-    method: "GET",
-    credentials: "include",
-    cache: request.cache,
-    redirect: "manual",
-    referrerPolicy: "no-referrer",
-    headers: { Accept: "text/html,application/xhtml+xml" }
-  }).then(responseFromLectioFetch);
+  return fetchLectioPageDirect(request.url, request.cache);
 });
